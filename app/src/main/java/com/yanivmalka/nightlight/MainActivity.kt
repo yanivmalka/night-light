@@ -298,7 +298,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             updLog = prefs.getString("updLog", "") ?: ""
             val n = withContext(Dispatchers.IO) { runCatching { Updater.latestBuild() }.getOrNull() }
             if (n == null) {
-                Updater.log(context, "לא הצלחתי לבדוק (אין רשת?)")
+                Updater.log(context, "לא הצלחתי לבדוק: " + Updater.lastError.ifEmpty { "אין רשת?" })
             } else if (n <= BuildConfig.VERSION_CODE) {
                 Updater.log(context, "מעודכן — גרסה $n היא האחרונה")
             } else {
@@ -557,7 +557,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     val sw = size.width.toFloat()
                     val shh = size.height.toFloat()
                     // grab a glowing shape and throw it (it bounces off the screen edges like a rubber ball)
-                    val grabbed = if (lava && (result == 2 || result == 0) && !drawMode) lavaSim.shapeAt(w0) else null
+                    val grabbed = if (lava && (result == 2 || result == 0)) lavaSim.shapeAt(w0) else null
                     if (grabbed != null) {
                         if (grabbed.shield > 0f) {
                             // its light shield chases the finger away
@@ -587,6 +587,29 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         }
                         val v = vel.calculateVelocity()
                         lavaSim.release(grabbed, v.x, v.y)
+                        return@awaitEachGesture
+                    }
+                    // pick up a creature (whale, jellyfish, anglerfish...) and throw it
+                    val creature = if (lava && (result == 2 || result == 0)) worldSim.swimmerAt(w0, 12.dp.toPx()) else null
+                    if (creature != null) {
+                        val vel = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                        vel.addPosition(down.uptimeMillis, p0)
+                        var prevC = p0
+                        worldSim.moveSwimmer(creature, last - prevC)
+                        prevC = last
+                        feedback(Haptic.SMALL)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!c.pressed) break
+                            c.consume()
+                            vel.addPosition(c.uptimeMillis, c.position)
+                            worldSim.moveSwimmer(creature, c.position - prevC)
+                            prevC = c.position
+                            tapMemo.lastTouch = c.uptimeMillis
+                        }
+                        val v = vel.calculateVelocity()
+                        worldSim.throwSwimmer(creature, v.x, v.y)
                         return@awaitEachGesture
                     }
                     // dragging the city: it slides sideways for a while, then stops

@@ -59,6 +59,21 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
     drawRect(Color.hsv(hsv[0], hsv[1], 0.25f))
     val sat = hsv[1].coerceIn(0.55f, 1f)
     if (world != null) drawSky(world, maxOf(dream, world.presence * 0.55f))
+    // echoes of the child's drawings, far away in the background
+    for (e in sim.echoes) {
+        val a = (minOf(e.age / 2.5f, (e.life - e.age) / 3f).coerceIn(0f, 1f)) * (0.14f + 0.42f * (1f - e.depth))
+        if (a <= 0.01f) continue
+        val c = Color.hsv(wrapHue(hsv[0] + e.hueShift), sat * (0.6f + 0.4f * (1f - e.depth)), 1f)
+        val ca = kotlin.math.cos(e.angle)
+        val sa = sin(e.angle)
+        for (p in e.parts) {
+            val cx = e.x + (p[0] * ca - p[1] * sa) * e.scale
+            val cy = e.y + (p[0] * sa + p[1] * ca) * e.scale
+            val r = (p[2] * e.scale).coerceAtLeast(1.5f)
+            drawCircle(c.copy(alpha = a * 0.25f), radius = r * 2.2f, center = Offset(cx, cy))
+            drawCircle(c.copy(alpha = a), radius = r, center = Offset(cx, cy))
+        }
+    }
     val blobAlpha = 1f - 0.6f * dream
     for (b in sim.blobs) {
         if (!b.alive) continue

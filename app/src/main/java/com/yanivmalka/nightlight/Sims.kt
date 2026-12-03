@@ -74,8 +74,52 @@ class ShapeBlob(
     fun partY(p: FloatArray) = y + (p[0] * sin(angle) + p[1] * cos(angle)) * scale
 }
 
+/** A five-pointed star made of circles. */
+private fun starShape(): Array<FloatArray> {
+    val out = ArrayList<FloatArray>()
+    out += floatArrayOf(0f, 0f, 0.32f)
+    for (k in 0 until 5) {
+        val a = -1.5708f + k * 1.2566f
+        for ((d, r) in listOf(0.35f to 0.2f, 0.58f to 0.14f, 0.78f to 0.09f, 0.92f to 0.05f)) {
+            out += floatArrayOf(cos(a) * d, sin(a) * d, r)
+        }
+    }
+    return out.toTypedArray()
+}
+
+/** An old key: a round ring, a long shaft and two teeth. */
+private fun keyShape(): Array<FloatArray> {
+    val out = ArrayList<FloatArray>()
+    for (k in 0 until 10) {
+        val a = k * 0.6283f
+        out += floatArrayOf(-0.6f + cos(a) * 0.27f, sin(a) * 0.27f, 0.09f)
+    }
+    var x = -0.3f
+    while (x <= 0.85f) {
+        out += floatArrayOf(x, 0f, 0.08f)
+        x += 0.11f
+    }
+    for (tx in listOf(0.58f, 0.78f)) {
+        out += floatArrayOf(tx, 0.12f, 0.07f)
+        out += floatArrayOf(tx, 0.24f, 0.07f)
+    }
+    return out.toTypedArray()
+}
+
 /** Each shape is a set of circles (dx, dy, r) in unit space; y grows downwards. */
 private val SHAPES: List<Array<FloatArray>> = listOf(
+    // star
+    starShape(),
+    // candle with a flame
+    arrayOf(
+        floatArrayOf(0f, -0.25f, 0.17f), floatArrayOf(0f, 0f, 0.18f), floatArrayOf(0f, 0.25f, 0.18f),
+        floatArrayOf(0f, 0.5f, 0.18f), floatArrayOf(0f, 0.72f, 0.18f),
+        floatArrayOf(-0.3f, 0.88f, 0.12f), floatArrayOf(0.3f, 0.88f, 0.12f), floatArrayOf(0f, 0.9f, 0.15f),
+        floatArrayOf(0f, -0.46f, 0.035f),
+        floatArrayOf(0f, -0.64f, 0.13f), floatArrayOf(0f, -0.8f, 0.09f), floatArrayOf(0f, -0.93f, 0.05f),
+    ),
+    // key
+    keyShape(),
     // duck
     arrayOf(
         floatArrayOf(0f, 0.2f, 0.45f), floatArrayOf(-0.35f, 0.25f, 0.35f), floatArrayOf(0.3f, 0.25f, 0.35f),
@@ -137,6 +181,29 @@ private val SHAPES: List<Array<FloatArray>> = listOf(
     ),
 )
 
+/** Indexes of the star, candle, key and heart. */
+private val FAVORITES = listOf(0, 1, 2, 8)
+
+/**
+ * An echo of a child's drawing, drawn by the night light itself in the background,
+ * at different sizes and depths (far = small and faint, near = big and brighter).
+ */
+class Echo(
+    val parts: Array<FloatArray>,
+    var x: Float,
+    var y: Float,
+    val scale: Float,
+    val depth: Float, // 0 near .. 1 far
+    val vx: Float,
+    val vy: Float,
+    val spin: Float,
+    val life: Float,
+    val hueShift: Float,
+) {
+    var age = 0f
+    var angle = Random.nextFloat() * 0.6f - 0.3f
+}
+
 class LavaSim {
     /** Touch feedback (vibration) for user actions. */
     var listener: ((Haptic) -> Unit)? = null
@@ -156,6 +223,12 @@ class LavaSim {
     private var drawingStartedAt = 0f
     private var strokeEndedAt = 0f
     private var stroking = false
+    /** The child's recent drawings, and their echoes drawn in the background for a while. */
+    private val drawings = ArrayList<Array<FloatArray>>()
+    val echoes = ArrayList<Echo>()
+    private var echoUntil = 0f
+    private var echoTimer = 0f
+
     /** After a shake, walls are off for a moment so things can roll off the screen. */
     private var wallsOff = 0f
 
@@ -253,6 +326,7 @@ class LavaSim {
         if (wallsOff > 0f) wallsOff -= dt
         stepShapes(dt, m)
         stepBubbles(dt, m)
+        stepEchoes(dt, m)
     }
 
     /** Shaking the phone flings everything — lava rolls off the screen. [dir] in screen units. */
@@ -496,6 +570,45 @@ class LavaSim {
         if (hypot(s.vx, s.vy) > m * 0.5f) listener?.invoke(Haptic.SPLASH)
     }
 
+    private fun stepEchoes(dt: Float, m: Float) {
+        if (drawings.isNotEmpty() && clock < echoUntil) {
+            echoTimer -= dt
+            if (echoTimer <= 0f && echoes.size < 9) {
+                echoTimer = rnd(2.5f, 6f)
+                val near = Random.nextFloat() * Random.nextFloat() // mostly far away
+                val depth = 1f - near
+                val dir = if (Random.nextBoolean()) 1f else -1f
+                val size = 0.3f + 1.2f * near
+                val parts = drawings.random()
+                val reach = parts.maxOf { kotlin.math.abs(it[0]) + it[2] } * 100f * size
+                echoes += Echo(
+                    parts,
+                    x = if (Random.nextFloat() < 0.5f) w * rnd(0.1f, 0.9f) else (if (dir > 0) -reach else w + reach),
+                    y = h * rnd(0.12f, 0.8f),
+                    scale = 100f * size,
+                    depth = depth,
+                    vx = dir * m * rnd(0.02f, 0.05f) * (0.4f + near),
+                    vy = -m * rnd(0f, 0.015f),
+                    spin = rnd(-0.12f, 0.12f),
+                    life = rnd(12f, 22f),
+                    hueShift = rnd(-40f, 40f),
+                )
+                echoes.sortByDescending { it.depth } // far ones are drawn first
+            }
+        } else if (clock >= echoUntil) {
+            drawings.clear()
+        }
+        val it = echoes.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            e.age += dt
+            e.x += e.vx * dt
+            e.y += e.vy * dt
+            e.angle += e.spin * dt
+            if (e.age >= e.life) it.remove()
+        }
+    }
+
     private fun stepBubbles(dt: Float, m: Float) {
         val d = exp(-1.6f * dt)
         val iter = bubbles.iterator()
@@ -554,7 +667,8 @@ class LavaSim {
     /** Double tap: a funny lava shape appears, floats a bit and dissolves. */
     fun spawnShape(pos: Offset, haptic: Boolean = true) {
         if (w <= 0f) return
-        var idx = Random.nextInt(SHAPES.size)
+        // stars, candles, keys and hearts come up more often
+        var idx = if (Random.nextFloat() < 0.55f) FAVORITES.random() else Random.nextInt(SHAPES.size)
         if (idx == lastShape) idx = (idx + 1) % SHAPES.size
         lastShape = idx
         val scale = min(w, h) * 0.15f
@@ -728,6 +842,12 @@ class LavaSim {
             floatArrayOf((drawing[i].x - cx) / unit, (drawing[i].y - cy) / unit, r)
         }
         shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 14f, formTime = 0.25f)
+        // remember it: the night light will draw it again in the background for a while
+        val stride = (parts.size / 120).coerceAtLeast(2)
+        drawings += Array((parts.size + stride - 1) / stride) { i -> parts[i * stride].copyOf().also { it[2] = r * 1.15f } }
+        if (drawings.size > 5) drawings.removeAt(0)
+        echoUntil = clock + 180f
+        echoTimer = rnd(2f, 4f)
         if (shapes.size > 4) shapes.removeAt(0)
         drawing.clear()
         listener?.invoke(Haptic.CREATE)

@@ -134,6 +134,8 @@ class Swimmer(
     /** Chased away by a light shield: extra speed that fades out. */
     var fleeX = 0f
     var fleeY = 0f
+    /** Held by a finger. */
+    var held = false
 }
 
 /**
@@ -624,6 +626,33 @@ class WorldSim {
         return false
     }
 
+    /** A creature under the finger (to pick up and throw), or null. */
+    fun swimmerAt(pos: Offset, slop: Float): Swimmer? {
+        for (s in swimmers.asReversed()) {
+            val bobY = sin(s.x / (w * 0.08f) + s.bob) * s.scale * 0.08f
+            val hit = s.t.parts.any { pt ->
+                hypotF(s.x + pt[0] * s.scale * s.dir - pos.x, s.y + bobY + pt[1] * s.scale - pos.y) < pt[2] * s.scale * (if (pt[3] > 0f) 3f else 1f) + slop
+            }
+            if (hit) return s
+        }
+        return null
+    }
+
+    fun moveSwimmer(s: Swimmer, d: Offset) {
+        s.held = true
+        s.x += d.x
+        s.y += d.y
+        lastTouch = clock
+    }
+
+    /** Let go of a creature: it flies on with the finger's speed and slows down. */
+    fun throwSwimmer(s: Swimmer, vx: Float, vy: Float) {
+        s.held = false
+        val m = min(w, h)
+        s.fleeX = vx.coerceIn(-m * 5f, m * 5f)
+        s.fleeY = vy.coerceIn(-m * 5f, m * 5f)
+    }
+
     /** Shaking rolls the clouds (and passing creatures) off the screen. */
     fun shake(dir: Offset, strength: Float) {
         val m = min(w, h)
@@ -690,6 +719,7 @@ class WorldSim {
         while (iter.hasNext()) {
             val s = iter.next()
             s.glowScale += (s.glowTarget - s.glowScale) * min(1f, dt * 4f)
+            if (s.held) continue
             if (s.glowTaps >= 4) s.glowAlpha = max(0f, s.glowAlpha - dt * 0.6f)
             if (s.fleeX != 0f || s.fleeY != 0f) {
                 s.x += s.fleeX * dt

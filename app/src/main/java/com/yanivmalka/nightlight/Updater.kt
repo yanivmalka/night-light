@@ -24,15 +24,32 @@ object Updater {
             .putString("updLog", "$t $msg").apply()
     }
 
+    /** Why the last check failed (shown in the menu). */
+    var lastError = ""
+
     /** Returns the newest published build number, or null on failure. Call off the main thread. */
     fun latestBuild(): Int? {
-        val c = URL("https://github.com/$REPO/releases/latest").openConnection() as HttpURLConnection
+        lastError = ""
+        val c = try {
+            URL("https://github.com/$REPO/releases/latest").openConnection() as HttpURLConnection
+        } catch (e: Exception) {
+            lastError = "אין רשת"
+            return null
+        }
         c.instanceFollowRedirects = false
         c.connectTimeout = 10_000
         c.readTimeout = 10_000
         return try {
-            val loc = c.getHeaderField("Location") ?: return null
+            val code = c.responseCode
+            val loc = c.getHeaderField("Location")
+            if (loc == null) {
+                lastError = if (code == 404) "המאגר ב-GitHub פרטי — הטלפון לא רואה את הגרסאות" else "GitHub ענה $code"
+                return null
+            }
             Regex("build-(\\d+)").find(loc)?.groupValues?.get(1)?.toIntOrNull()
+        } catch (e: java.io.IOException) {
+            lastError = "אין רשת"
+            null
         } finally {
             c.disconnect()
         }
