@@ -58,17 +58,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
     val hsv = base.toHsv()
     drawRect(Color.hsv(hsv[0], hsv[1], 0.25f))
     val sat = hsv[1].coerceIn(0.55f, 1f)
-    if (dream > 0.01f) {
-        drawRect(
-            Brush.verticalGradient(
-                listOf(
-                    Color(0xFF0B1030).copy(alpha = dream),
-                    Color(0xFF2A1B4A).copy(alpha = dream),
-                    Color.hsv(hsv[0], sat, 0.6f).copy(alpha = dream),
-                )
-            )
-        )
-    }
+    if (world != null) drawSky(world, maxOf(dream, world.presence * 0.55f))
     val blobAlpha = 1f - 0.6f * dream
     for (b in sim.blobs) {
         if (!b.alive) continue
@@ -86,7 +76,10 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
             center = center,
         )
     }
-    if (world != null) drawWorld(world, Color.hsv(wrapHue(hsv[0] + 180f), 0.5f, 1f), dream)
+    if (world != null) {
+        drawWorld(world, Color.hsv(wrapHue(hsv[0] + 180f), 0.5f, 1f), dream)
+        drawClouds(world)
+    }
     // Funny shapes (double tap): soft lava clouds that form, float and dissolve
     for (sh in sim.shapes) {
         val form = (sh.age / sh.formTime).coerceIn(0f, 1f)
@@ -143,6 +136,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
             center = center,
         )
     }
+    if (world != null) drawBirds(world)
 }
 
 fun DrawScope.drawSparkles(sim: SparkleSim, base: Color) {

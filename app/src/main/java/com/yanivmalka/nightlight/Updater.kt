@@ -76,3 +76,68 @@ object Updater {
         return true
     }
 }
+
+/**
+ * Installs an update through PackageInstaller. On Android 12+ once this app has installed
+ * itself one time, later updates install silently in the background (no question asked).
+ * Otherwise Android shows its own confirmation.
+ */
+object SilentInstaller {
+    fun install(context: android.content.Context, file: java.io.File): Boolean {
+        return try {
+            val pi = context.packageManager.packageInstaller
+            val params = android.content.pm.PackageInstaller.SessionParams(
+                android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            )
+            params.setAppPackageName(context.packageName)
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                params.setRequireUserAction(android.content.pm.PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+            val id = pi.createSession(params)
+            pi.openSession(id).use { session ->
+                session.openWrite("update.apk", 0, file.length()).use { out ->
+                    file.inputStream().use { it.copyTo(out) }
+                    session.fsync(out)
+                }
+                val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (android.os.Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0)
+                val pending = android.app.PendingIntent.getBroadcast(
+                    context, id, Intent(context, InstallResultReceiver::class.java), flags
+                )
+                session.commit(pending.intentSender)
+            }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+}
+
+/** Receives the install result; if Android needs a confirmation, shows it. */
+class InstallResultReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: android.content.Context, intent: Intent) {
+        val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999)
+        if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            @Suppress("DEPRECATION")
+            val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.startActivity(confirm)
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+/** After the app updated itself, try to open it again right away. */
+class UpdatedReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: android.content.Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        try {
+            context.startActivity(
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
+        }
+    }
+}

@@ -42,6 +42,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -85,6 +87,16 @@ import kotlinx.coroutines.isActive
 import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        SoundEngine.start()
+    }
+
+    override fun onStop() {
+        SoundEngine.stop()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -200,18 +212,41 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     val haptics = remember { Haptics(context) }
     haptics.enabled = hapticsOn
     haptics.strength = hapticStrength
-    lavaSim.listener = haptics::play
-    sparkleSim.listener = haptics::play
+    val feedback: (Haptic) -> Unit = remember {
+        { h: Haptic ->
+            haptics.play(h)
+            SoundEngine.play(h)
+        }
+    }
+    lavaSim.listener = feedback
+    sparkleSim.listener = feedback
 
     // Automatic color that wanders through a palette, guided by the music's mood
     var autoColor by remember { mutableStateOf(prefs.getBoolean("autoColor", false)) }
     var autoHue by remember { mutableFloatStateOf(color.toHsv()[0]) }
     var autoSat by remember { mutableFloatStateOf(0.85f) }
 
-    // Auto-update
+    // Auto-update. "Development mode" turns itself on for 2 days after every new version:
+    // then the app checks every minute and installs updates silently in the background.
+    // Otherwise it checks only when the app starts.
     var updateFile by remember { mutableStateOf<File?>(null) }
     var updateBuild by remember { mutableStateOf(0) }
     var autoPrompted by remember { mutableStateOf(0) }
+    val devWindowMs = 48L * 3600_000L
+    var devUntil by remember {
+        val installedAt = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        }.getOrDefault(System.currentTimeMillis())
+        val seen = prefs.getLong("seenInstall", 0L)
+        var until = prefs.getLong("devUntil", 0L)
+        if (installedAt != seen) {
+            // a new version was just installed -> we're developing, turn the flag on
+            if (until != 1L) until = installedAt + devWindowMs
+            prefs.edit().putLong("seenInstall", installedAt).putLong("devUntil", until).apply()
+        }
+        mutableLongStateOf(until)
+    }
+    val devMode = devUntil > System.currentTimeMillis()
 
     BackHandler(enabled = !controlsVisible) { controlsVisible = true }
 
@@ -224,19 +259,49 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 if (f != null) {
                     updateFile = f
                     updateBuild = n
+                    if (devUntil > System.currentTimeMillis()) {
+                        // development mode: install right away in the background
+                        autoPrompted = n
+                        withContext(Dispatchers.IO) { SilentInstaller.install(context, f) }
+                    }
                 }
             }
+            if (devUntil <= System.currentTimeMillis()) break // outside dev mode: only at startup
             delay(60_000)
         }
     }
-    // Offer the install automatically once per new version, when the menu is open
+    // Outside development mode: offer the install once per version, when the menu is open
     LaunchedEffect(updateBuild, controlsVisible) {
         val f = updateFile
         if (f != null && controlsVisible && autoPrompted != updateBuild) {
             autoPrompted = updateBuild
-            runCatching { Updater.install(context, f) }
+            withContext(Dispatchers.IO) { SilentInstaller.install(context, f) }
         }
     }
+
+    // Sounds, lullaby, child's name, falling-asleep mode
+    var musicOn by remember { mutableStateOf(prefs.getBoolean("musicOn", false)) }
+    var musicVol by remember { mutableFloatStateOf(prefs.getFloat("musicVol", 0.35f)) }
+    var instrument by remember { mutableStateOf(prefs.getInt("instrument", 0)) }
+    var sfxOn by remember { mutableStateOf(prefs.getBoolean("sfxOn", true)) }
+    var sfxVol by remember { mutableFloatStateOf(prefs.getFloat("sfxVol", 0.5f)) }
+    var childName by remember { mutableStateOf(prefs.getString("childName", "") ?: "") }
+    var windDown by remember { mutableStateOf(prefs.getBoolean("windDown", true)) }
+    var sleepStartAt by remember { mutableLongStateOf(0L) }
+    var wind by remember { mutableFloatStateOf(0f) } // 0..1 how far into falling asleep
+    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil) {
+        prefs.edit()
+            .putBoolean("musicOn", musicOn).putFloat("musicVol", musicVol).putInt("instrument", instrument)
+            .putBoolean("sfxOn", sfxOn).putFloat("sfxVol", sfxVol).putString("childName", childName)
+            .putBoolean("windDown", windDown).putLong("devUntil", devUntil)
+            .apply()
+    }
+    SoundEngine.musicOn = musicOn
+    SoundEngine.musicVol = musicVol
+    SoundEngine.instrument = instrument
+    SoundEngine.sfxOn = sfxOn
+    SoundEngine.sfxVol = sfxVol
+    worldSim.childName = childName
 
     // Save settings
     LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode, autoCreatures, worldOn) {
@@ -257,7 +322,10 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Screen brightness (dimming)
-    LaunchedEffect(brightness) { setScreenBrightness(brightness.coerceIn(0.01f, 1f)) }
+    val windStep = (wind * 20f).toInt()
+    LaunchedEffect(brightness, windStep) {
+        setScreenBrightness((brightness * (1f - 0.85f * windStep / 20f)).coerceIn(0.01f, 1f))
+    }
 
     // Sleep timer with a 30 second fade-out at the end
     LaunchedEffect(sleepEndAt) {
@@ -302,8 +370,16 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         var autoTargetSat = autoSat
         while (isActive) {
             withFrameNanos { now ->
-                val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                val rawDt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
                 last = now
+                // falling asleep: during the sleep timer everything gets darker, slower and calmer
+                val nowMs = System.currentTimeMillis()
+                wind = if (windDown && sleepEndAt != 0L && sleepEndAt > sleepStartAt) {
+                    ((nowMs - sleepStartAt).toFloat() / (sleepEndAt - sleepStartAt)).coerceIn(0f, 1f)
+                } else 0f
+                SoundEngine.tempo = 1f - 0.6f * wind
+                SoundEngine.fade = fade * (1f - 0.5f * wind)
+                val dt = rawDt * (1f - 0.7f * wind)
                 val reacting = hasMic && musicReact && mode != Mode.MUSIC
                 val lv = if (reacting) level else 0f
                 val b = bands
@@ -336,8 +412,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     Mode.LAVA -> {
                         if (blowOn && hasMic) lavaSim.blow(blowLevel, dt)
                         lavaSim.step(dt, speed, musicLevel)
-                        worldSim.step(dt, autoCreatures, worldOn)
-                        if (autoCreatures && lavaSim.w > 0f) {
+                        val calm = wind < 0.3f
+                        worldSim.step(dt, autoCreatures && calm, worldOn && calm)
+                        if (autoCreatures && calm && lavaSim.w > 0f) {
                             shapeTimer -= dt
                             if (shapeTimer <= 0f) {
                                 shapeTimer = 18f + Random.nextFloat() * 20f
@@ -541,7 +618,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             }
             // Extra dimming below the screen's minimum brightness + sleep fade-out.
             // With music, the light breathes slightly brighter on the bass.
-            val dim = ((1f - brightness) * 0.85f - 0.15f * musicBass).coerceIn(0f, 1f)
+            val dim = (1f - (1f - ((1f - brightness) * 0.85f - 0.15f * musicBass).coerceIn(0f, 1f)) * (1f - 0.8f * wind)).coerceIn(0f, 1f)
             val alpha = 1f - (1f - dim) * fade
             drawRect(Color.Black.copy(alpha = alpha.coerceIn(0f, 1f)))
         }
@@ -613,7 +690,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFFFFC46B))
-                            .clickable { runCatching { Updater.install(context, uf) } }
+                            .clickable { SilentInstaller.install(context, uf) }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                     )
                 }
@@ -777,6 +854,49 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     }
                 }
 
+                SectionTitle("צלילים")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip(if (musicOn) "🎵 מוזיקה: פועל" else "🎵 מוזיקה: כבוי", selected = musicOn) { musicOn = !musicOn }
+                    Chip(if (sfxOn) "🔊 פצפוצים: פועל" else "🔊 פצפוצים: כבוי", selected = sfxOn) {
+                        sfxOn = !sfxOn
+                        if (sfxOn) SoundEngine.play(Haptic.POP)
+                    }
+                }
+                if (musicOn) {
+                    Row(
+                        Modifier
+                            .padding(top = 8.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf("🎁 תיבת נגינה", "🎼 קסילופון", "🎋 חליל פאן").forEachIndexed { i, label ->
+                            Chip(label, selected = instrument == i) { instrument = i }
+                        }
+                    }
+                    LabeledSlider("עוצמת מוזיקה", musicVol, 0f..1f, "${(musicVol * 100).toInt()}%") { musicVol = it }
+                }
+                if (sfxOn) {
+                    LabeledSlider("עוצמת פצפוצים", sfxVol, 0f..1f, "${(sfxVol * 100).toInt()}%") {
+                        sfxVol = it
+                    }
+                }
+
+                if (mode == Mode.LAVA) {
+                    SectionTitle("שם בעננים")
+                    OutlinedTextField(
+                        value = childName,
+                        onValueChange = { childName = it.take(14) },
+                        singleLine = true,
+                        placeholder = { Text("שם הילד/ה — יופיע בעננים", color = Color(0x88FFFFFF)) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            focusedBorderColor = Color(0xFFFFC46B),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
                 SectionTitle("כיבוי אוטומטי")
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
@@ -785,10 +905,39 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     sleepOptions.forEach { m ->
                         Chip(if (m == 0) "ללא" else "$m דק׳", selected = m == sleepMinutes) {
                             sleepMinutes = m
-                            sleepEndAt = if (m == 0) 0L else System.currentTimeMillis() + m * 60_000L
+                            sleepStartAt = System.currentTimeMillis()
+                            sleepEndAt = if (m == 0) 0L else sleepStartAt + m * 60_000L
                         }
                     }
                 }
+
+                Row(Modifier.padding(top = 8.dp)) {
+                    Chip(if (windDown) "😴 הירדמות הדרגתית: פועל" else "😴 הירדמות הדרגתית: כבוי", selected = windDown) { windDown = !windDown }
+                }
+                Text(
+                    "עם טיימר: האור מתעמעם לאט, התנועה והמוזיקה מאטות, והעולם נרגע — עד שהמנורה כבה.",
+                    color = Color(0x99FFFFFF),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+
+                SectionTitle("עדכונים")
+                val hoursLeft = ((devUntil - System.currentTimeMillis()) / 3600_000L).coerceAtLeast(0L)
+                Row {
+                    Chip(
+                        if (devMode) "🛠 מצב פיתוח: פעיל עוד $hoursLeft ש׳" else "🛠 מצב פיתוח: כבוי",
+                        selected = devMode,
+                    ) {
+                        devUntil = if (devMode) 1L else System.currentTimeMillis() + devWindowMs
+                    }
+                }
+                Text(
+                    if (devMode) "בודק עדכון כל דקה ומתקין אוטומטית ברקע. גרסה ${BuildConfig.VERSION_CODE}."
+                    else "בודק עדכון רק בפתיחת האפליקציה. גרסה ${BuildConfig.VERSION_CODE}.",
+                    color = Color(0x99FFFFFF),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
 
                 Spacer(Modifier.height(10.dp))
                 Text(

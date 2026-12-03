@@ -9,7 +9,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -129,6 +134,9 @@ class WorldItem(val kind: Int, var x: Float, val width: Float, val height: Float
     var grow = 0f
     var built = 0
     val seed = Random.nextInt(1000)
+    var fruits = 0
+    var fruitTimer = rr(3f, 7f)
+    var pickerComing = false
     val target get() = if (kind == 2) floors * 2 else floors
 }
 
@@ -152,6 +160,32 @@ class Worker(var x: Float, var dir: Float, val speed: Float, var minX: Float, va
     var carrying = false
     var lift = 0f // height above ground while climbing
     var waving = false
+    // fruit pickers
+    var picker = false
+    var tree: WorldItem? = null
+    var basket = 0
+    var pickTimer = 0f
+}
+
+/** A drifting cloud. kind: 0 puff, 1 happy face, 2 the child's name. */
+class Cloud(var x: Float, val y: Float, val size: Float, val kind: Int, val text: String = "") {
+    var age = 0f
+    val life = if (kind == 2) 28f else 24f
+    val speed = rr(0.012f, 0.025f) * (if (Random.nextBoolean()) 1f else -1f)
+    val puffs = Array(Random.nextInt(6, 10)) {
+        floatArrayOf(rr(-1f, 1f), rr(-0.3f, 0.15f), rr(0.35f, 0.6f))
+    }
+}
+
+/** A flock of birds: starts far away (small), comes closer and flies past in front of the screen. */
+class Flock(val fromLeft: Boolean, n: Int) {
+    var t = 0f
+    val dur = rr(12f, 16f)
+    val birds = Array(n) { i ->
+        val row = (i + 1) / 2
+        val side = if (i % 2 == 0) 1f else -1f
+        floatArrayOf(-row * 1.4f + rr(-0.3f, 0.3f), row * 0.7f * side + rr(-0.2f, 0.2f), Random.nextFloat() * 6.283f)
+    }
 }
 
 /** Workers build a stone tower by hand, one climbs it, waves, and climbs down. */
@@ -175,6 +209,25 @@ class WorldSim {
     private var swimTimer = 5f
     private var buildTimer = 3f
     private var lastTouch = -1000f
+
+    // sky: day/night, clouds, birds
+    val clouds = ArrayList<Cloud>()
+    val flocks = ArrayList<Flock>()
+    var childName = ""
+    /** 0..1 position in the day; 0.25 = noon, 0.75 = midnight. */
+    var dayPhase = 0.6f
+        private set
+    private var cloudTimer = 2f
+    private var flockTimer = 25f
+    private var nameTimer = 6f
+    private var faceTimer = 25f
+    private var pickerCooldown = 8f
+    /** 1 = full day, 0 = night. */
+    val dayness: Float
+        get() {
+            val v = 0.5f + 0.5f * sin(dayPhase * 6.2832f)
+            return (v * v * (3f - 2f * v))
+        }
 
     /** City camera: zooms out as the city grows (1 = normal, smaller = see more). */
     var scale = 1f
@@ -219,6 +272,7 @@ class WorldSim {
         if (w <= 0f) return
         clock += dt
         stepCreatures(dt, creatures, building)
+        stepSky(dt, creatures)
 
         // the dream world: appears while you play, fades away ~1 minute after the last touch
         val alive = building && clock - lastTouch < 60f
@@ -242,6 +296,13 @@ class WorldSim {
             }
         }
         for (it in items) {
+            if (it.kind == 0 && it.grow >= 1f && it.fruits < 6) {
+                it.fruitTimer -= dt
+                if (it.fruitTimer <= 0f) {
+                    it.fruits++
+                    it.fruitTimer = rr(4f, 9f)
+                }
+            }
             when (it.kind) {
                 0 -> it.grow = min(1f, it.grow + dt / 10f)
                 1 -> it.grow = min(1f, it.grow + dt / 5f)
@@ -251,7 +312,74 @@ class WorldSim {
         stepCrane(dt)
         stepTruck(dt)
         stepTower(dt)
+        stepPickers(dt)
         stepWorkers(dt)
+    }
+
+    private fun stepSky(dt: Float, creatures: Boolean) {
+        dayPhase = (dayPhase + dt / 150f) % 1f // a whole day every 2.5 minutes
+        val m = min(w, h)
+        // ordinary clouds only while the dream world is there
+        if (presence > 0.2f) {
+            cloudTimer -= dt
+            if (cloudTimer <= 0f) {
+                cloudTimer = rr(6f, 12f)
+                if (clouds.count { it.kind == 0 } < 5) clouds += Cloud(w * rr(0.05f, 0.95f), h * rr(0.08f, 0.35f), m * rr(0.1f, 0.18f), 0)
+            }
+        }
+        if (creatures) {
+            faceTimer -= dt
+            if (faceTimer <= 0f) {
+                faceTimer = rr(35f, 60f)
+                clouds += Cloud(w * rr(0.25f, 0.75f), h * rr(0.15f, 0.4f), m * 0.16f, 1)
+            }
+            if (childName.isNotBlank()) {
+                nameTimer -= dt
+                if (nameTimer <= 0f) {
+                    nameTimer = rr(45f, 75f)
+                    if (clouds.none { it.kind == 2 }) clouds += Cloud(w * 0.5f, h * rr(0.2f, 0.35f), m * 0.2f, 2, childName.trim())
+                }
+            }
+            flockTimer -= dt
+            if (flockTimer <= 0f) {
+                flockTimer = rr(40f, 70f)
+                if (flocks.isEmpty()) flocks += Flock(Random.nextBoolean(), Random.nextInt(5, 10))
+            }
+        }
+        val ci = clouds.iterator()
+        while (ci.hasNext()) {
+            val c = ci.next()
+            c.age += dt
+            c.x += c.speed * w * dt
+            if (c.age >= c.life) ci.remove()
+        }
+        val fi = flocks.iterator()
+        while (fi.hasNext()) {
+            val f = fi.next()
+            f.t += dt
+            if (f.t >= f.dur) fi.remove()
+        }
+    }
+
+    /** Fruit pickers walk to a tree full of fruit and fill their baskets. */
+    private fun stepPickers(dt: Float) {
+        pickerCooldown -= dt
+        if (pickerCooldown > 0f) return
+        pickerCooldown = rr(6f, 12f)
+        val tree = items.filter { it.kind == 0 && it.fruits >= 3 && !it.pickerComing }.randomOrNull() ?: return
+        tree.pickerComing = true
+        val fromLeft = Random.nextBoolean()
+        val k = Worker(
+            if (fromLeft) -cityW * 0.05f else cityW * 1.05f,
+            if (fromLeft) 1f else -1f,
+            cityW * rr(0.025f, 0.04f),
+            tree.x,
+            tree.x + tree.width,
+        )
+        k.picker = true
+        k.tree = tree
+        k.job = 4
+        workers += k
     }
 
     private fun shiftAll(d: Float) {
@@ -437,7 +565,25 @@ class WorldSim {
                 k.job == 1 && tj != null -> tj.pileX
                 k.job == 2 && tj != null -> tj.item.x + tj.item.width / 2f
                 k.job == 3 && tj != null -> tj.item.x + tj.item.width / 2f
+                k.job == 4 -> k.tree?.let { it.x + it.width / 2f + it.width * 0.25f * k.dir }
                 else -> null
+            }
+            if (k.job == 5) {
+                // picking fruit, one by one, into the basket
+                k.pickTimer += dt
+                if (k.pickTimer >= 1.2f) {
+                    k.pickTimer = 0f
+                    val t = k.tree
+                    if (t != null && t.fruits > 0 && t in items) {
+                        t.fruits--
+                        k.basket++
+                    } else {
+                        t?.pickerComing = false
+                        k.job = 0
+                        k.leaving = true
+                    }
+                }
+                continue
             }
             if (goal != null) {
                 val d = goal - k.x
@@ -447,6 +593,10 @@ class WorldSim {
                         1 -> {
                             k.carrying = true
                             k.job = 2
+                        }
+                        4 -> {
+                            k.job = 5
+                            k.pickTimer = 0f
                         }
                         2 -> {
                             k.carrying = false
@@ -630,6 +780,15 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
                     drawCircle(SIL, radius = cr, center = Offset(cx, top - cr * 0.6f))
                     drawCircle(SIL, radius = cr * 0.8f, center = Offset(cx - cr * 0.7f, top - cr * 0.1f))
                     drawCircle(SIL, radius = cr * 0.8f, center = Offset(cx + cr * 0.7f, top - cr * 0.1f))
+                    // fruit (in color, so you can see what's ripe)
+                    for (i in 0 until it.fruits) {
+                        val a = it.seed * 0.7f + i * 2.1f
+                        val fx = cx + cos(a) * cr * 0.8f
+                        val fy = top - cr * 0.35f + sin(a) * cr * 0.45f
+                        val fc = if ((it.seed + i) % 3 == 0) Color(0xFFFF5A3C) else Color(0xFFFFA62B)
+                        drawCircle(fc.copy(alpha = 0.35f), radius = cr * 0.2f, center = Offset(fx, fy))
+                        drawCircle(fc, radius = cr * 0.1f, center = Offset(fx, fy))
+                    }
                 }
             }
             1 -> { // house
@@ -793,6 +952,21 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
         drawLine(SIL, Offset(k.x, hip), Offset(k.x - swing, feet), lw)
         drawLine(SIL, Offset(k.x, hip), Offset(k.x, neck), lw * 1.4f)
         when {
+            k.picker -> {
+                // arm reaching up while picking, basket in the other hand
+                if (k.job == 5) {
+                    val reach = sin(k.pickTimer * 5f) * wh * 0.08f
+                    drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x - k.dir * wh * 0.1f, neck - wh * 0.45f + reach), lw)
+                }
+                val bx = k.x + k.dir * wh * 0.28f
+                val by = hip - wh * 0.02f
+                drawLine(SIL, Offset(k.x, neck + wh * 0.08f), Offset(bx, by - wh * 0.08f), lw)
+                drawArc(SIL, 0f, 180f, true, topLeft = Offset(bx - wh * 0.16f, by - wh * 0.12f), size = Size(wh * 0.32f, wh * 0.26f))
+                drawArc(SIL, 180f, 180f, false, topLeft = Offset(bx - wh * 0.12f, by - wh * 0.22f), size = Size(wh * 0.24f, wh * 0.22f), style = Stroke(lw * 0.6f))
+                for (i in 0 until min(k.basket, 5)) {
+                    drawCircle(Color(0xFFFFA62B), radius = wh * 0.045f, center = Offset(bx - wh * 0.09f + i * wh * 0.045f, by - wh * 0.01f))
+                }
+            }
             k.waving -> {
                 val wave = sin(k.step * 1.5f + world.presence) * wh * 0.15f
                 drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.25f + wave, neck - wh * 0.3f), lw)
@@ -807,7 +981,145 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
             else -> drawLine(SIL, Offset(k.x, neck + wh * 0.08f), Offset(k.x + k.dir * wh * 0.25f, hip - wh * 0.05f), lw)
         }
         drawCircle(SIL, radius = wh * 0.11f, center = Offset(k.x, neck - wh * 0.1f))
-        drawCircle(WINDOW.copy(alpha = 0.9f), radius = wh * 0.12f, center = Offset(k.x, neck - wh * 0.16f))
-        drawRect(WINDOW.copy(alpha = 0.9f), topLeft = Offset(k.x - wh * 0.16f, neck - wh * 0.17f), size = Size(wh * 0.32f, wh * 0.04f))
+        if (!k.picker) {
+            drawCircle(WINDOW.copy(alpha = 0.9f), radius = wh * 0.12f, center = Offset(k.x, neck - wh * 0.16f))
+            drawRect(WINDOW.copy(alpha = 0.9f), topLeft = Offset(k.x - wh * 0.16f, neck - wh * 0.17f), size = Size(wh * 0.32f, wh * 0.04f))
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------- sky
+
+/** Background sky that changes from day to night. [alpha] 0..1 how much of it shows over the lava. */
+fun DrawScope.drawSky(world: WorldSim, alpha: Float) {
+    if (alpha <= 0.01f) return
+    val d = world.dayness
+    fun mix(a: Color, b: Color) = Color(
+        a.red + (b.red - a.red) * d,
+        a.green + (b.green - a.green) * d,
+        a.blue + (b.blue - a.blue) * d,
+    )
+    val top = mix(Color(0xFF070B24), Color(0xFF3E86D6))
+    val mid = mix(Color(0xFF1C1640), Color(0xFF8CC4F0))
+    val bottom = mix(Color(0xFF3A2350), Color(0xFFF7D08A))
+    drawRect(Brush.verticalGradient(listOf(top.copy(alpha = alpha), mid.copy(alpha = alpha), bottom.copy(alpha = alpha))))
+
+    val w = size.width
+    val h = size.height
+    // stars at night
+    val night = 1f - d
+    if (night > 0.05f) {
+        for (i in 0 until 40) {
+            val sx = ((i * 73) % 100) / 100f * w
+            val sy = ((i * 37) % 55) / 100f * h
+            val tw = 0.5f + 0.5f * sin(world.dayPhase * 400f + i)
+            drawCircle(Color.White.copy(alpha = alpha * night * tw * 0.8f), radius = 1.5f + (i % 3), center = Offset(sx, sy))
+        }
+    }
+    // sun by day, moon by night, moving along an arc
+    val p = world.dayPhase
+    val sunT = ((p + 0.0f) % 0.5f) / 0.5f // 0..1 across the sky during each half
+    val cx = w * (0.1f + 0.8f * sunT)
+    val cy = h * (0.45f - 0.35f * sin(sunT * 3.1416f))
+    val r = min(w, h) * 0.06f
+    if (p < 0.5f) {
+        drawCircle(Brush.radialGradient(listOf(Color(0xFFFFE08A).copy(alpha = 0.6f * alpha), Color.Transparent), center = Offset(cx, cy), radius = r * 3f), radius = r * 3f, center = Offset(cx, cy))
+        drawCircle(Color(0xFFFFE9A8).copy(alpha = alpha), radius = r, center = Offset(cx, cy))
+    } else {
+        drawCircle(Color(0xFFF2F0E6).copy(alpha = alpha * 0.9f), radius = r * 0.8f, center = Offset(cx, cy))
+        drawCircle(top.copy(alpha = alpha), radius = r * 0.7f, center = Offset(cx + r * 0.35f, cy - r * 0.15f))
+    }
+}
+
+/** Clouds: soft puffs, happy faces, and the child's name. */
+fun DrawScope.drawClouds(world: WorldSim) {
+    val d = world.dayness
+    val base = Color(
+        0.72f + 0.28f * d,
+        0.74f + 0.26f * d,
+        0.86f + 0.14f * d,
+    )
+    for (c in world.clouds) {
+        val form = (c.age / 4f).coerceIn(0f, 1f)
+        val out = ((c.life - c.age) / 5f).coerceIn(0f, 1f)
+        val a = form * out
+        if (a <= 0f) continue
+        val spread = 1f + (1f - out) * 0.6f // puffs drift apart as the cloud fades
+        if (c.kind == 2) {
+            val paint = android.graphics.Paint().apply {
+                isAntiAlias = true
+                textAlign = android.graphics.Paint.Align.CENTER
+                typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+                textSize = (size.width * 0.8f / (c.text.length.coerceAtLeast(2) * 0.75f)).coerceAtMost(size.height * 0.16f)
+                color = android.graphics.Color.argb((a * 150).toInt(), (base.red * 255).toInt(), (base.green * 255).toInt(), (base.blue * 255).toInt())
+                maskFilter = android.graphics.BlurMaskFilter(textSize * 0.18f * spread, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            }
+            val nc = drawContext.canvas.nativeCanvas
+            nc.drawText(c.text, c.x, c.y, paint)
+            paint.maskFilter = android.graphics.BlurMaskFilter(paint.textSize * 0.05f * spread, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            paint.alpha = (a * 220).toInt()
+            nc.drawText(c.text, c.x, c.y, paint)
+            continue
+        }
+        for (pf in c.puffs) {
+            val center = Offset(c.x + pf[0] * c.size * spread, c.y + pf[1] * c.size * spread)
+            val r = pf[2] * c.size * (0.6f + 0.4f * form)
+            drawCircle(
+                Brush.radialGradient(
+                    0f to base.copy(alpha = 0.75f * a),
+                    0.7f to base.copy(alpha = 0.55f * a),
+                    1f to base.copy(alpha = 0f),
+                    center = center,
+                    radius = r,
+                ),
+                radius = r,
+                center = center,
+            )
+        }
+        if (c.kind == 1) {
+            // a happy face
+            drawCircle(base.copy(alpha = 0.8f * a), radius = c.size * 0.75f, center = Offset(c.x, c.y))
+            val ink = Color(0xFF3A3550).copy(alpha = 0.75f * a)
+            drawCircle(ink, radius = c.size * 0.08f, center = Offset(c.x - c.size * 0.28f, c.y - c.size * 0.12f))
+            drawCircle(ink, radius = c.size * 0.08f, center = Offset(c.x + c.size * 0.28f, c.y - c.size * 0.12f))
+            drawArc(
+                ink, 20f, 140f, false,
+                topLeft = Offset(c.x - c.size * 0.38f, c.y - c.size * 0.2f),
+                size = Size(c.size * 0.76f, c.size * 0.5f),
+                style = Stroke(width = c.size * 0.07f),
+            )
+            drawCircle(Color(0xFFFF8FA3).copy(alpha = 0.35f * a), radius = c.size * 0.1f, center = Offset(c.x - c.size * 0.45f, c.y + c.size * 0.08f))
+            drawCircle(Color(0xFFFF8FA3).copy(alpha = 0.35f * a), radius = c.size * 0.1f, center = Offset(c.x + c.size * 0.45f, c.y + c.size * 0.08f))
+        }
+    }
+}
+
+/** Birds coming from far away and flying past in front of the screen. */
+fun DrawScope.drawBirds(world: WorldSim) {
+    val w = size.width
+    val h = size.height
+    val m = min(w, h)
+    for (f in world.flocks) {
+        val p = (f.t / f.dur).coerceIn(0f, 1f)
+        val near = 0.08f + 2.6f * p.pow(3f) // grows as they approach
+        val startX = if (f.fromLeft) w * 0.15f else w * 0.85f
+        val endX = if (f.fromLeft) w * 1.4f else -w * 0.4f
+        val cx = startX + (endX - startX) * p * p
+        val cy = h * (0.18f + 0.35f * p * p)
+        val bs = m * 0.05f * near
+        val alpha = (p / 0.1f).coerceIn(0f, 1f) * 0.85f
+        for (b in f.birds) {
+            val dirX = if (f.fromLeft) 1f else -1f
+            val bx = cx + b[0] * bs * 2.2f * dirX
+            val by = cy + b[1] * bs * 2.2f
+            val flap = sin(f.t * 9f + b[2])
+            val path = Path().apply {
+                moveTo(bx - bs, by - bs * 0.45f * flap)
+                quadraticBezierTo(bx - bs * 0.45f, by - bs * 0.35f, bx, by)
+                quadraticBezierTo(bx + bs * 0.45f, by - bs * 0.35f, bx + bs, by - bs * 0.45f * flap)
+            }
+            drawPath(path, Color(0xFF07060C).copy(alpha = alpha), style = Stroke(width = (bs * 0.14f).coerceAtLeast(1.5f)))
+        }
     }
 }
