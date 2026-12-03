@@ -213,6 +213,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     // Pinch zoom ("diving in"): screen = world * zoom + zoomOffset
     var zoom by remember { mutableFloatStateOf(1f) }
     var zoomOffset by remember { mutableStateOf(Offset.Zero) }
+    // Tap-zoom into the city: each tap goes a step deeper, then back out
+    var zoomTarget by remember { mutableFloatStateOf(1f) }
+    var zoomPivotScreen by remember { mutableStateOf(Offset.Zero) }
+    var zoomPivotWorld by remember { mutableStateOf(Offset.Zero) }
+    // Flying out: city -> region -> planet -> other worlds (and diving into other cities)
+    val cosmos = remember { Cosmos() }
+    var placeHue by remember { mutableFloatStateOf(0f) }
 
     // Vibration on touch (for kids who like to play before sleep)
     var hapticsOn by remember { mutableStateOf(prefs.getBoolean("haptics", true)) }
@@ -271,7 +278,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 val g = kotlin.math.sqrt(ax * ax + ay * ay + az * az)
                 val extra = g - 9.81f
                 val now = android.os.SystemClock.uptimeMillis()
-                if (extra > 9f && now - lastShake > 350L) {
+                if (extra > 11f && now - lastShake > 450L) {
                     lastShake = now
                     // content keeps moving the other way (inertia): screen x = -ax, screen y = +ay
                     val len = kotlin.math.sqrt(ax * ax + ay * ay).coerceAtLeast(0.1f)
@@ -485,11 +492,23 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 prevBass = bass
                 // the dream ends: zoom slowly drifts back out after a while without touching
                 val idle = (android.os.SystemClock.uptimeMillis() - tapMemo.lastTouch) / 1000f
-                if (zoom > 1f && idle > 25f) {
-                    val nz = 1f + (zoom - 1f) * exp(-dt * 0.3f)
-                    zoomOffset = zoomOffset * ((nz - 1f) / (zoom - 1f).coerceAtLeast(0.0001f))
-                    zoom = if (nz < 1.001f) 1f else nz
-                    if (zoom == 1f) zoomOffset = Offset.Zero
+                if (zoom > 1f && idle > 25f && zoomTarget != 1f) zoomTarget = 1f
+                // smooth tap-zoom
+                if (kotlin.math.abs(zoom - zoomTarget) > 0.001f && idle > 0.05f) {
+                    val nz = zoom + (zoomTarget - zoom) * (1f - exp(-rawDt * (if (zoomTarget == 1f && idle > 25f) 0.4f else 3.5f)))
+                    zoom = if (kotlin.math.abs(nz - zoomTarget) < 0.002f) zoomTarget else nz
+                    val off = zoomPivotScreen - zoomPivotWorld * zoom
+                    zoomOffset = if (zoom <= 1.0005f) Offset.Zero else Offset(
+                        off.x.coerceIn(lavaSim.w * (1f - zoom), 0f),
+                        off.y.coerceIn(lavaSim.h * (1f - zoom), 0f),
+                    )
+                }
+                // dream travel between cities and worlds
+                if (mode == Mode.LAVA) {
+                    if (cosmos.step(rawDt, idle < 0.3f)) {
+                        worldSim.newPlace()
+                        placeHue = if (cosmos.current.seed == 1) 0f else cosmos.current.world.hue
+                    }
                 }
                 frame = now
             }
@@ -500,7 +519,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(interactive, controlsVisible) {
+            .pointerInput(interactive, controlsVisible, drawMode) {
                 val menuZone = 72.dp.toPx()
                 val doubleDist = 120.dp.toPx()
                 fun toWorld(pt: Offset): Offset = (pt - zoomOffset) / zoom
@@ -541,6 +560,40 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     }
                     val lava = mode == Mode.LAVA
                     val w0 = toWorld(p0)
+                    val sw = size.width.toFloat()
+                    val shh = size.height.toFloat()
+                    // up in the sky (map / planets / space): taps pick a place, drags fly around
+                    if (lava && cosmos.alt > 0.3f && result != 3) {
+                        cosmos.touched()
+                        if (result == 1) {
+                            cosmos.tap(p0, sw, shh, 48.dp.toPx())
+                            feedback(Haptic.SMALL)
+                        } else {
+                            var prev = last
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                c.consume()
+                                cosmos.pinch(1f, c.position - prev, c.position, sw, shh)
+                                prev = c.position
+                                tapMemo.lastTouch = c.uptimeMillis
+                            }
+                        }
+                        return@awaitEachGesture
+                    }
+                    // tap in the city: zoom in a step, another step, then back out
+                    if (lava && result == 1 && worldOn && worldSim.presence > 0.3f && p0.y > shh * 0.6f) {
+                        zoomTarget = when {
+                            zoomTarget < 1.5f -> 1.8f
+                            zoomTarget < 2.5f -> 2.8f
+                            else -> 1f
+                        }
+                        zoomPivotScreen = p0
+                        zoomPivotWorld = w0
+                        feedback(Haptic.SMALL)
+                        return@awaitEachGesture
+                    }
                     when (result) {
                         3 -> {
                             while (true) {
@@ -549,7 +602,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 val z = ev.calculateZoom()
                                 val pan = ev.calculatePan()
                                 val cen = ev.calculateCentroid(useCurrent = true)
-                                if (cen != Offset.Unspecified) {
+                                if (cen != Offset.Unspecified && lava && (cosmos.alt > 0f || (zoom <= 1.001f && z < 1f))) {
+                                    // pinching out past the whole screen: fly up and away
+                                    cosmos.pinch(z, pan, cen, sw, shh)
+                                    zoom = 1f
+                                    zoomTarget = 1f
+                                    zoomOffset = Offset.Zero
+                                } else if (cen != Offset.Unspecified) {
                                     val nz = (zoom * z).coerceIn(1f, 4f)
                                     var off = cen - (cen - zoomOffset) * (nz / zoom) + pan
                                     off = Offset(
@@ -557,6 +616,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                         off.y.coerceIn(size.height * (1f - nz), 0f),
                                     )
                                     zoom = nz
+                                    zoomTarget = nz
                                     zoomOffset = if (nz == 1f) Offset.Zero else off
                                 }
                                 ev.changes.forEach { it.consume() }
@@ -637,7 +697,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             @Suppress("UNUSED_VARIABLE") val tick = frame // redraw every frame
             val t = animT
             val base = if (autoColor) Color.hsv(autoHue, autoSat.coerceIn(0f, 1f), 1f) else color
-            val c = base.shiftHue(musicHue)
+            val c = base.shiftHue(musicHue + (if (mode == Mode.LAVA) placeHue else 0f))
             when (mode) {
                 Mode.SOLID -> drawSolid(c)
                 Mode.BREATHE -> drawBreathe(t, c, bpm)
@@ -646,12 +706,20 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     lavaSim.ensure(size.width, size.height, density)
                     worldSim.ensure(size.width, size.height, density)
                     val dream = ((zoom - 1f) / 1.5f).coerceIn(0f, 1f) * worldSim.presence
-                    withTransform({
-                        translate(zoomOffset.x, zoomOffset.y)
-                        scale(zoom, zoom, pivot = Offset.Zero)
-                    }) {
-                        drawLava(lavaSim, c, musicBass, worldSim, dream)
+                    val alt = cosmos.alt
+                    val mapA = ((alt - 0.9f) / 1.1f).coerceIn(0f, 1f)
+                    if (mapA < 1f) {
+                        // flying up: the whole scene shrinks away first
+                        val ss = exp(-alt * 0.7f)
+                        withTransform({
+                            scale(ss, ss, pivot = Offset(size.width / 2f, size.height / 2f))
+                            translate(zoomOffset.x, zoomOffset.y)
+                            scale(zoom, zoom, pivot = Offset.Zero)
+                        }) {
+                            drawLava(lavaSim, c, musicBass, worldSim, dream)
+                        }
                     }
+                    if (alt > 0.05f) drawCosmos(cosmos, mapA.coerceAtLeast((alt / 0.9f).coerceIn(0f, 1f) * 0.6f), t)
                 }
                 Mode.SPARKLE -> {
                     sparkleSim.ensure(size.width, size.height, density)
@@ -860,7 +928,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         Chip("🏗 עולם חלומי", selected = worldOn) { worldOn = !worldOn }
                     }
                     Text(
-                        "צורות מצחיקות וחיות עוברות מעצמן. כשמשחקים, נבנה ברקע עולם — עצים, בתים ומנוף עם פועלים. צביטה בשתי אצבעות צוללת פנימה. כשמפסיקים לגעת, החלום מתפוגג.",
+                        "צורות וחיות עוברות מעצמן, ונבנית עיר בחלום. נגיעה בעיר מתקרבת צעד אחרי צעד ואז יוצאת. צביטה החוצה עפה למעלה — שכונה, עיר, יבשת, כוכב ועולמות אחרים. נגיעה באור של עיר צוללת אליה; אם עוזבים, טייס אוטומטי נוחת בעיר קרובה.",
                         color = Color(0x99FFFFFF),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(top = 6.dp),

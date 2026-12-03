@@ -4,6 +4,7 @@ import androidx.compose.ui.geometry.Offset
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -240,20 +241,21 @@ class LavaSim {
     fun shake(dir: Offset, strength: Float) {
         if (w <= 0f) return
         val m = min(w, h)
-        val k = m * 2.5f * strength
-        wallsOff = 2.5f
+        // gentle, like things moving in water
+        val k = m * 0.9f * strength
+        wallsOff = 3f
         for (b in blobs) {
             if (!b.alive || b === held) continue
             b.vx += dir.x * k * rnd(0.7f, 1.3f)
             b.vy += dir.y * k * rnd(0.7f, 1.3f)
         }
         for (s in shapes) {
-            s.vx += dir.x * k * 1.4f
-            s.vy += dir.y * k * 1.4f
+            s.vx += dir.x * k
+            s.vy += dir.y * k
         }
         for (p in bubbles) {
-            p.vx += dir.x * k * 1.5f
-            p.vy += dir.y * k * 1.5f
+            p.vx += dir.x * k
+            p.vy += dir.y * k
         }
         listener?.invoke(Haptic.SPLASH)
     }
@@ -267,7 +269,7 @@ class LavaSim {
             s.x += sin(s.age * 0.8f + s.wobble) * m * 0.01f * dt
             s.x += s.vx * dt
             s.y += s.vy * dt
-            val sd = exp(-0.8f * dt)
+            val sd = exp(-1.6f * dt) // water drag
             s.vx *= sd
             s.vy *= sd
             if (s.x < -s.scale * 3f || s.x > w + s.scale * 3f || s.y < -s.scale * 3f || s.y > h + s.scale * 3f) {
@@ -307,6 +309,18 @@ class LavaSim {
     }
 
     fun tap(pos: Offset) {
+        // funny shapes and drawings pop too
+        for (s in shapes) {
+            if (s.dissolved) continue
+            val hitShape = s.parts.any { pt ->
+                hypot(s.x + pt[0] * s.scale - pos.x, s.y + pt[1] * s.scale - pos.y) < pt[2] * s.scale * 1.3f + 10f * density
+            }
+            if (hitShape) {
+                s.age = max(s.age, s.life - 1.2f)
+                listener?.invoke(Haptic.POP)
+                return
+            }
+        }
         var hit: Blob? = null
         var best = Float.MAX_VALUE
         for (b in blobs) {
@@ -733,15 +747,15 @@ class SparkleSim {
             if (!s.alive || Random.nextFloat() > 0.75f) continue
             s.alive = false
             s.respawnIn = rnd(2f, 6f)
-            val sp = m * strength * rnd(1.5f, 3f)
+            val sp = m * strength * rnd(0.6f, 1.2f)
             bits += Particle(
                 s.x * w, s.y * h, dir.x * sp + rnd(-60f, 60f), dir.y * sp + rnd(-60f, 60f),
                 r = density * rnd(1.2f, 3f), maxLife = rnd(0.8f, 1.6f), hueShift = s.hueShift,
             )
         }
         for (p in bits) {
-            p.vx += dir.x * m * 2f * strength
-            p.vy += dir.y * m * 2f * strength
+            p.vx += dir.x * m * 0.8f * strength
+            p.vy += dir.y * m * 0.8f * strength
         }
         while (bits.size > 1000) bits.removeAt(0)
         listener?.invoke(Haptic.SMALL)
