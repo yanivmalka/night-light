@@ -63,7 +63,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -145,6 +147,29 @@ private val vividPalette = listOf(
     floatArrayOf(0f, 0.95f), floatArrayOf(25f, 1f), floatArrayOf(320f, 0.9f), floatArrayOf(50f, 0.95f),
     floatArrayOf(285f, 0.9f), floatArrayOf(200f, 0.95f), floatArrayOf(130f, 0.85f),
 )
+
+/** One finger on the screen and what it's doing. */
+private class Finger(val id: Long, val p0: Offset, val t0: Long) {
+    var kind = PENDING
+    var last = p0
+    var moved = false
+    val vel = androidx.compose.ui.input.pointer.util.VelocityTracker()
+    var shape: ShapeBlob? = null
+    var grabOff = Offset.Zero
+    var creature: Swimmer? = null
+    var blob: Blob? = null
+
+    companion object {
+        const val PENDING = 0
+        const val SHAPE = 1
+        const val CREATURE = 2
+        const val CITY = 3
+        const val DRAW = 4
+        const val PUSH = 5
+        const val HOLD = 6
+        const val DONE = 7
+    }
+}
 
 private class TapMemo {
     var at = 0L
@@ -526,7 +551,6 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             .pointerInput(interactive, controlsVisible, drawMode) {
                 val menuZone = 72.dp.toPx()
                 val doubleDist = 120.dp.toPx()
-                fun toWorld(pt: Offset): Offset = pt
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val p0 = down.position
@@ -538,233 +562,190 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         if (waitForUpOrCancellation() != null) controlsVisible = !controlsVisible
                         return@awaitEachGesture
                     }
-                    tapMemo.lastTouch = down.uptimeMillis
-                    worldSim.touched()
-                    // tap = pop, double tap = surprise, drag = push/draw/throw, long press = create
-                    var result = 0 // 0 long press, 1 tap, 2 drag, 3 pinch
-                    var last = p0
-                    withTimeoutOrNull(450L) {
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            if (ev.changes.count { it.pressed } >= 2) {
-                                result = 3
-                                break
-                            }
-                            val c = ev.changes.firstOrNull { it.id == down.id }
-                            if (c == null || !c.pressed) {
-                                result = 1
-                                break
-                            }
-                            if ((c.position - p0).getDistance() > viewConfiguration.touchSlop) {
-                                result = 2
-                                last = c.position
-                                break
-                            }
-                        }
-                    }
+                    // Every finger plays on its own: tap = pop / little bubble, double tap = surprise,
+                    // drag = push / draw / throw, press = big bubble, long press = special shape
                     val lava = mode == Mode.LAVA
-                    val w0 = toWorld(p0)
-                    val sw = size.width.toFloat()
                     val shh = size.height.toFloat()
-                    // grab a glowing shape and throw it (it bounces off the screen edges like a rubber ball)
-                    val grabbed = if (lava && (result == 2 || result == 0)) lavaSim.shapeAt(w0) else null
-                    if (grabbed != null) {
-                        if (grabbed.shield > 0f) {
-                            // its light shield chases the finger away
-                            lavaSim.scare(grabbed, w0)
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!c.pressed) break
-                                c.consume()
-                            }
-                            return@awaitEachGesture
-                        }
-                        lavaSim.grab(grabbed, w0)
-                        lavaSim.moveGrab(grabbed, toWorld(last))
-                        val vel = androidx.compose.ui.input.pointer.util.VelocityTracker()
-                        vel.addPosition(down.uptimeMillis, p0)
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!c.pressed) break
-                            c.consume()
-                            vel.addPosition(c.uptimeMillis, c.position)
-                            lavaSim.moveGrab(grabbed, toWorld(c.position))
-                            tapMemo.lastTouch = c.uptimeMillis
-                            worldSim.touched()
-                            if (!grabbed.held || grabbed.shield > 0f) break
-                        }
-                        val v = vel.calculateVelocity()
-                        lavaSim.release(grabbed, v.x, v.y)
-                        return@awaitEachGesture
+                    val slop = viewConfiguration.touchSlop
+                    val fingers = HashMap<PointerId, Finger>()
+                    var cityFinger: PointerId? = null
+
+                    fun begin(id: PointerId, pos: Offset, t: Long) {
+                        val f = Finger(id.value, pos, t)
+                        f.vel.addPosition(t, pos)
+                        fingers[id] = f
+                        tapMemo.lastTouch = t
+                        worldSim.touched()
                     }
-                    // pick up a creature (whale, jellyfish, anglerfish...) and throw it
-                    val creature = if (lava && (result == 2 || result == 0)) worldSim.swimmerAt(w0, 12.dp.toPx()) else null
-                    if (creature != null) {
-                        val vel = androidx.compose.ui.input.pointer.util.VelocityTracker()
-                        vel.addPosition(down.uptimeMillis, p0)
-                        var prevC = p0
-                        worldSim.moveSwimmer(creature, last - prevC)
-                        prevC = last
-                        feedback(Haptic.SMALL)
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!c.pressed) break
-                            c.consume()
-                            vel.addPosition(c.uptimeMillis, c.position)
-                            worldSim.moveSwimmer(creature, c.position - prevC)
-                            prevC = c.position
-                            tapMemo.lastTouch = c.uptimeMillis
-                        }
-                        val v = vel.calculateVelocity()
-                        worldSim.throwSwimmer(creature, v.x, v.y)
-                        return@awaitEachGesture
-                    }
-                    // dragging the city: it slides sideways for a while, then stops
-                    if (lava && result == 2 && !drawMode && worldOn && worldSim.presence > 0.3f && p0.y > shh * 0.6f) {
-                        val vel = androidx.compose.ui.input.pointer.util.VelocityTracker()
-                        vel.addPosition(down.uptimeMillis, p0)
-                        worldSim.dragCity(last.x - p0.x)
-                        var prevX = last.x
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!c.pressed) break
-                            c.consume()
-                            vel.addPosition(c.uptimeMillis, c.position)
-                            worldSim.dragCity(c.position.x - prevX)
-                            prevX = c.position.x
-                            tapMemo.lastTouch = c.uptimeMillis
-                        }
-                        worldSim.flingCity(vel.calculateVelocity().x)
-                        return@awaitEachGesture
-                    }
-                    when (result) {
-                        3 -> {
-                            // two fingers: nothing special
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                if (ev.changes.count { it.pressed } < 1) break
-                                ev.changes.forEach { it.consume() }
-                            }
-                        }
-                        1 -> {
-                            val now = down.uptimeMillis
-                            val isDouble = now - tapMemo.at < 350L && (p0 - tapMemo.pos).getDistance() < doubleDist
-                            // creatures first: a bulb lights up strongly; a dark creature lights up / goes dark;
-                            // quick taps one after another pop it
-                            val creatureTap = if (lava) {
-                                if (worldSim.touchGlow(w0, 10.dp.toPx())) 3 else worldSim.tapCreature(w0, 8.dp.toPx())
-                            } else 0
-                            if (creatureTap != 0) {
-                                tapMemo.at = 0L
-                                when (creatureTap) {
-                                    2 -> lavaSim.burstParts(worldSim.lastPopped)
-                                    3 -> feedback(Haptic.CREATE)
-                                    else -> feedback(Haptic.SMALL)
+
+                    // the finger did something (moved, or stayed down long enough): decide what it's doing
+                    fun decide(f: Finger, id: PointerId, pos: Offset, held: Boolean) {
+                        if (lava) {
+                            val sh = lavaSim.shapeAt(f.p0)
+                            if (sh != null && !sh.held) {
+                                if (sh.shield > 0f) {
+                                    lavaSim.scare(sh, f.p0) // its light shield chases the finger away
+                                    f.kind = Finger.DONE
+                                } else {
+                                    f.shape = sh
+                                    f.grabOff = lavaSim.grab(sh, f.p0)
+                                    lavaSim.moveGrab(sh, pos, f.grabOff)
+                                    f.kind = Finger.SHAPE
                                 }
-                            } else if (isDouble) {
-                                tapMemo.at = 0L
-                                if (lava) lavaSim.spawnShape(w0) else sparkleSim.bigBang(w0)
+                                return
+                            }
+                            val cr = worldSim.swimmerAt(f.p0, 12.dp.toPx())
+                            if (cr != null) {
+                                f.creature = cr
+                                worldSim.moveSwimmer(cr, pos - f.p0)
+                                feedback(Haptic.SMALL)
+                                f.kind = Finger.CREATURE
+                                return
+                            }
+                            if (!held && !drawMode && cityFinger == null && worldOn && worldSim.presence > 0.3f && f.p0.y > shh * 0.6f) {
+                                cityFinger = id
+                                worldSim.dragCity(pos.x - f.p0.x)
+                                f.kind = Finger.CITY
+                                return
+                            }
+                        }
+                        if (drawMode) {
+                            if (lava) {
+                                lavaSim.startDraw(f.id, f.p0)
+                                lavaSim.moveDraw(f.id, pos)
                             } else {
-                                tapMemo.at = now
-                                tapMemo.pos = p0
-                                if (lava) {
-                                    // clouds, shapes and bubbles pop; on empty lava a little bubble appears
-                                    val popped = worldSim.popAt(w0, 8.dp.toPx())
-                                    if (popped != null) lavaSim.burstParts(popped) else lavaSim.tap(w0)
-                                } else sparkleSim.tap(w0)
+                                sparkleSim.drawAt(f.p0)
+                                sparkleSim.drawAt(pos)
+                            }
+                            f.kind = Finger.DRAW
+                        } else if (held) {
+                            if (lava) {
+                                f.blob = lavaSim.startHold(f.p0)
+                            } else sparkleSim.startHold(f.id, f.p0)
+                            f.kind = Finger.HOLD
+                        } else {
+                            if (lava) lavaSim.drag(pos, pos - f.p0) else sparkleSim.drag(pos, pos - f.p0)
+                            f.kind = Finger.PUSH
+                        }
+                    }
+
+                    fun move(f: Finger, id: PointerId, pos: Offset, t: Long) {
+                        f.vel.addPosition(t, pos)
+                        tapMemo.lastTouch = t
+                        if (f.kind != Finger.CITY) worldSim.touched()
+                        if ((pos - f.p0).getDistance() > slop * 2f) f.moved = true
+                        when (f.kind) {
+                            Finger.PENDING -> if ((pos - f.p0).getDistance() > slop) decide(f, id, pos, held = false)
+                            Finger.SHAPE -> f.shape?.let { sh ->
+                                lavaSim.moveGrab(sh, pos, f.grabOff)
+                                if (sh.shield > 0f) {
+                                    val v = f.vel.calculateVelocity()
+                                    lavaSim.release(sh, v.x, v.y, f.grabOff)
+                                    f.kind = Finger.DONE
+                                }
+                            }
+                            Finger.CREATURE -> f.creature?.let { worldSim.moveSwimmer(it, pos - f.last) }
+                            Finger.CITY -> worldSim.dragCity(pos.x - f.last.x)
+                            Finger.DRAW -> if (lava) lavaSim.moveDraw(f.id, pos) else sparkleSim.drawAt(pos)
+                            Finger.PUSH -> if (lava) lavaSim.drag(pos, pos - f.last) else sparkleSim.drag(pos, pos - f.last)
+                            Finger.HOLD -> if (lava) f.blob?.let { lavaSim.moveHold(it, pos) } else sparkleSim.moveHold(f.id, pos)
+                            else -> {}
+                        }
+                        f.last = pos
+                    }
+
+                    fun finish(f: Finger, id: PointerId, t: Long) {
+                        val v = f.vel.calculateVelocity()
+                        when (f.kind) {
+                            Finger.PENDING -> {
+                                // a tap
+                                val p0 = f.p0
+                                val isDouble = t - tapMemo.at < 350L && (p0 - tapMemo.pos).getDistance() < doubleDist
+                                // creatures first: a bulb lights up strongly; a dark creature lights up / goes dark;
+                                // quick taps one after another pop it
+                                val creatureTap = if (lava) {
+                                    if (worldSim.touchGlow(p0, 10.dp.toPx())) 3 else worldSim.tapCreature(p0, 8.dp.toPx())
+                                } else 0
+                                if (creatureTap != 0) {
+                                    tapMemo.at = 0L
+                                    when (creatureTap) {
+                                        2 -> lavaSim.burstParts(worldSim.lastPopped)
+                                        3 -> feedback(Haptic.CREATE)
+                                        else -> feedback(Haptic.SMALL)
+                                    }
+                                } else if (isDouble) {
+                                    tapMemo.at = 0L
+                                    if (lava) lavaSim.spawnShape(p0) else sparkleSim.bigBang(p0)
+                                } else {
+                                    tapMemo.at = t
+                                    tapMemo.pos = p0
+                                    if (lava) {
+                                        // clouds, shapes and bubbles pop; on empty lava a little bubble appears
+                                        val popped = worldSim.popAt(p0, 8.dp.toPx())
+                                        if (popped != null) lavaSim.burstParts(popped) else lavaSim.tap(p0)
+                                    } else sparkleSim.tap(p0)
+                                }
+                            }
+                            Finger.SHAPE -> f.shape?.let { lavaSim.release(it, v.x, v.y, f.grabOff) }
+                            Finger.CREATURE -> f.creature?.let { worldSim.throwSwimmer(it, v.x, v.y) }
+                            Finger.CITY -> {
+                                worldSim.flingCity(v.x)
+                                cityFinger = null
+                            }
+                            Finger.DRAW -> if (lava) lavaSim.endDraw(f.id)
+                            Finger.HOLD -> if (lava) {
+                                f.blob?.let { lavaSim.endHold(it, v.x * 0.6f, v.y * 0.6f) }
+                            } else sparkleSim.endHold(f.id)
+                            else -> {}
+                        }
+                        f.kind = Finger.DONE
+                    }
+
+                    // timers: still for a moment = press; still for longer = special shape
+                    fun timers(now: Long) {
+                        for ((id, f) in fingers) {
+                            if (f.kind == Finger.PENDING && now - f.t0 >= 450L) decide(f, id, f.last, held = true)
+                            if (lava && f.kind == Finger.HOLD && !f.moved && now - f.t0 >= 1200L) {
+                                f.blob?.let { lavaSim.holdToShape(it, f.last) }
+                                feedback(Haptic.CREATE)
+                                f.kind = Finger.DONE
                             }
                         }
-                        2 -> if (drawMode) {
-                            // Drawing: lava line becomes a cloud; sparkles leave a glitter line
-                            if (lava) lavaSim.startDraw(w0) else sparkleSim.drawAt(w0)
-                            var pos = toWorld(last)
-                            while (true) {
-                                if (lava) lavaSim.moveDraw(pos) else sparkleSim.drawAt(pos)
-                                val ev = awaitPointerEvent()
-                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!c.pressed) break
-                                c.consume()
-                                pos = toWorld(c.position)
-                                tapMemo.lastTouch = c.uptimeMillis
-                                worldSim.touched()
-                            }
-                            if (lava) lavaSim.endDraw()
-                        } else {
-                            var prev = w0
-                            var pos = toWorld(last)
-                            while (true) {
-                                val d: Offset = pos - prev
-                                if (lava) lavaSim.drag(pos, d) else sparkleSim.drag(pos, d)
-                                prev = pos
-                                val ev = awaitPointerEvent()
-                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!c.pressed) break
-                                c.consume()
-                                pos = toWorld(c.position)
-                                tapMemo.lastTouch = c.uptimeMillis
-                                worldSim.touched()
-                            }
+                    }
+
+                    fun nextDeadline(): Long {
+                        var d = Long.MAX_VALUE
+                        for (f in fingers.values) {
+                            if (f.kind == Finger.PENDING) d = minOf(d, f.t0 + 450L)
+                            if (lava && f.kind == Finger.HOLD && !f.moved) d = minOf(d, f.t0 + 1200L)
                         }
-                        else -> if (drawMode) {
-                            // drawing slowly (finger held still first) still draws
-                            if (lava) lavaSim.startDraw(w0) else sparkleSim.drawAt(w0)
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!c.pressed) break
-                                c.consume()
-                                val pos = toWorld(c.position)
-                                if (lava) lavaSim.moveDraw(pos) else sparkleSim.drawAt(pos)
-                                tapMemo.lastTouch = c.uptimeMillis
-                                worldSim.touched()
-                            }
-                            if (lava) lavaSim.endDraw()
-                        } else {
-                            // press: a big bubble grows; keep pressing (still) and it turns into a special shape
-                            if (lava) lavaSim.startHold(w0) else sparkleSim.startHold(w0)
-                            var prev = w0
-                            var prevT = down.uptimeMillis
-                            var vx = 0f
-                            var vy = 0f
-                            var moved = false
-                            var shaped = false
-                            while (true) {
-                                val left = 1200L - (android.os.SystemClock.uptimeMillis() - down.uptimeMillis)
-                                val ev = if (lava && !shaped && !moved && left > 0) {
-                                    withTimeoutOrNull(left) { awaitPointerEvent() }
-                                } else awaitPointerEvent()
-                                if (ev == null) {
-                                    shaped = true
-                                    lavaSim.holdToShape(prev)
-                                    feedback(Haptic.CREATE)
+                        return d
+                    }
+
+                    begin(down.id, p0, down.uptimeMillis)
+                    while (fingers.isNotEmpty()) {
+                        val deadline = nextDeadline()
+                        val ev = if (deadline == Long.MAX_VALUE) awaitPointerEvent() else {
+                            val wait = (deadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(1L)
+                            withTimeoutOrNull(wait) { awaitPointerEvent() }
+                        }
+                        if (ev != null) {
+                            for (c in ev.changes) {
+                                val f = fingers[c.id]
+                                if (f == null) {
+                                    if (c.pressed && !c.previousPressed) begin(c.id, c.position, c.uptimeMillis)
                                     continue
                                 }
-                                if (shaped) {
-                                    ev.changes.forEach { it.consume() }
-                                    if (ev.changes.none { it.pressed }) break
-                                    continue
+                                if (!c.pressed) {
+                                    finish(f, c.id, c.uptimeMillis)
+                                    fingers.remove(c.id)
+                                } else if (c.positionChanged() || c.position != f.last) {
+                                    move(f, c.id, c.position, c.uptimeMillis)
                                 }
-                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if ((c.position - p0).getDistance() > viewConfiguration.touchSlop * 2f) moved = true
-                                if (!c.pressed) break
                                 c.consume()
-                                val cp = toWorld(c.position)
-                                val dtMs = (c.uptimeMillis - prevT).coerceAtLeast(1L)
-                                vx = (cp.x - prev.x) * 1000f / dtMs
-                                vy = (cp.y - prev.y) * 1000f / dtMs
-                                prev = cp
-                                prevT = c.uptimeMillis
-                                tapMemo.lastTouch = c.uptimeMillis
-                                if (lava) lavaSim.moveHold(cp) else sparkleSim.moveHold(cp)
-                            }
-                            if (!shaped) {
-                                if (lava) lavaSim.endHold(vx * 0.6f, vy * 0.6f) else sparkleSim.endHold()
                             }
                         }
+                        timers(android.os.SystemClock.uptimeMillis())
                     }
                 }
             }

@@ -156,21 +156,27 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         val ga = sh.age * 2.2f + sh.wobble
         drawCircle(Color.White.copy(alpha = 0.7f * a), radius = 3.dp.toPx(), center = Offset(sh.x + kotlin.math.cos(ga) * r * 0.93f, sh.y + sin(ga) * r * 0.93f))
     }
-    // A drawing in progress: a glowing lava line under the finger
-    if (sim.drawing.isNotEmpty()) {
+    // Drawings in progress (one line per finger): a glowing lava line
+    if (sim.drawing.isNotEmpty() || sim.activeStrokes.isNotEmpty()) {
         val c = Color.hsv(hsv[0], sat, 1f)
         val r = 14.dp.toPx()
-        for (pt in sim.drawing) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(c.copy(alpha = 0.95f), c.copy(alpha = 0.5f), c.copy(alpha = 0f)),
-                    center = pt,
-                    radius = r,
-                ),
-                radius = r,
-                center = pt,
-            )
+        val gap = 7.dp.toPx() * 2.5f
+        val path = Path()
+        fun add(pts: List<Offset>) {
+            var prev: Offset? = null
+            for (pt in pts) {
+                val pr = prev
+                if (pr == null || (pt - pr).getDistance() > gap) {
+                    path.moveTo(pt.x, pt.y)
+                    path.lineTo(pt.x + 0.01f, pt.y)
+                } else path.lineTo(pt.x, pt.y)
+                prev = pt
+            }
         }
+        add(sim.drawing)
+        for (st in sim.activeStrokes.values) add(st)
+        drawPath(path, c.copy(alpha = 0.35f), style = Stroke(width = r * 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawPath(path, c.copy(alpha = 0.95f), style = Stroke(width = r * 1.1f, cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
     // Droplets from popped lava: soft and out of focus, like lava bursting in water
     for (p in sim.bubbles) {

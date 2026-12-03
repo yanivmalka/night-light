@@ -37,6 +37,7 @@ class Blob(var x: Float, var y: Float, var r: Float, val hueShift: Float, val ph
     var respawnIn = 0f
     var grow = 1f
     var spawned = false // created by the user (long press)
+    var held = false // under a finger
 }
 
 /** A lava "cloud" that briefly takes a funny shape — like shapes you spot in clouds. */
@@ -236,15 +237,15 @@ class LavaSim {
     var h = 0f
     var density = 1f
     private var t = 0f
-    private var held: Blob? = null
     private var lastShape = -1
 
     // Finger drawing that turns into a lava cloud
     val drawing = ArrayList<Offset>()
+    /** Lines being drawn right now, one per finger. */
+    val activeStrokes = HashMap<Long, ArrayList<Offset>>()
     private var clock = 0f // real seconds
     private var drawingStartedAt = 0f
     private var strokeEndedAt = 0f
-    private var stroking = false
     /** The child's recent drawings, and their echoes drawn in the background for a while. */
     private val drawings = ArrayList<Array<FloatArray>>()
     private val echoGaps = ArrayList<Float>()
@@ -265,7 +266,6 @@ class LavaSim {
             blobs.clear()
             bubbles.clear()
             shapes.clear()
-            held = null
             val m = min(w, h)
             repeat(7) { i ->
                 blobs += Blob(
@@ -284,12 +284,13 @@ class LavaSim {
         val k = speed * (1f + 0.8f * music)
         t += dt * k
         clock += dt
-        if (drawing.isNotEmpty()) {
+        if (drawing.isNotEmpty() || activeStrokes.isNotEmpty()) {
             // lifting the finger leaves a short pause to add more lines, then it comes alive
-            if (!stroking && clock - strokeEndedAt > 1.2f) finishDrawing()
+            if (activeStrokes.isEmpty() && clock - strokeEndedAt > 1.2f) finishDrawing()
             // drawing time is limited
             else if (clock - drawingStartedAt > 10f) {
-                stroking = false
+                for (st in activeStrokes.values) drawing.addAll(st)
+                activeStrokes.clear()
                 finishDrawing()
             }
         }
@@ -298,7 +299,7 @@ class LavaSim {
         val iterB = blobs.iterator()
         while (iterB.hasNext()) {
             val b = iterB.next()
-            if (b === held) {
+            if (b.held) {
                 b.grow = min(1.7f, b.grow + dt * 1.1f) // keeps growing while you hold
                 continue
             }
@@ -361,7 +362,7 @@ class LavaSim {
         val k = m * 0.9f * strength
         wallsOff = 3f
         for (b in blobs) {
-            if (!b.alive || b === held) continue
+            if (!b.alive || b.held) continue
             b.vx += dir.x * k * rnd(0.7f, 1.3f)
             b.vy += dir.y * k * rnd(0.7f, 1.3f)
         }
@@ -444,7 +445,7 @@ class LavaSim {
             if (s.shield <= 0f) continue
             val sr = s.shieldR
             for (b in blobs) {
-                if (!b.alive || b === held) continue
+                if (!b.alive || b.held) continue
                 val dx = b.x - s.x
                 val dy = b.y - s.y
                 val d = hypot(dx, dy).coerceAtLeast(1f)
@@ -564,26 +565,25 @@ class LavaSim {
         listener?.invoke(Haptic.SMALL)
     }
 
-    // Grabbing a shape: it follows the finger and is thrown with the finger's speed
-    private var grabDX = 0f
-    private var grabDY = 0f
-
-    fun grab(s: ShapeBlob, pos: Offset) {
+    // Grabbing a shape: it follows the finger and is thrown with the finger's speed.
+    // [grab] returns where the finger holds it (relative to its middle).
+    fun grab(s: ShapeBlob, pos: Offset): Offset {
         s.held = true
         s.vx = 0f
         s.vy = 0f
-        grabDX = pos.x - s.x
-        grabDY = pos.y - s.y
         listener?.invoke(Haptic.SMALL)
+        return Offset(pos.x - s.x, pos.y - s.y)
     }
 
-    fun moveGrab(s: ShapeBlob, pos: Offset) {
-        s.x = pos.x - grabDX
-        s.y = pos.y - grabDY
+    fun moveGrab(s: ShapeBlob, pos: Offset, off: Offset) {
+        s.x = pos.x - off.x
+        s.y = pos.y - off.y
         s.spin *= 0.9f
     }
 
-    fun release(s: ShapeBlob, vx: Float, vy: Float) {
+    fun release(s: ShapeBlob, vx: Float, vy: Float, off: Offset) {
+        val grabDX = off.x
+        val grabDY = off.y
         s.held = false
         val m = min(w, h)
         s.vx = vx.coerceIn(-m * 6f, m * 6f)
@@ -710,7 +710,7 @@ class LavaSim {
     fun repelAt(x: Float, y: Float, r: Float, dt: Float) {
         val m = min(w, h)
         for (b in blobs) {
-            if (!b.alive || b === held) continue
+            if (!b.alive || b.held) continue
             val dx = b.x - x
             val dy = b.y - y
             val d = hypot(dx, dy).coerceAtLeast(1f)
@@ -747,7 +747,7 @@ class LavaSim {
     /** The wind pushes everything sideways a little; light things more. [force] in px/s². */
     fun wind(force: Float, dt: Float) {
         if (force == 0f) return
-        for (b in blobs) if (b.alive && b !== held) b.vx += force * 0.25f * dt
+        for (b in blobs) if (b.alive && !b.held) b.vx += force * 0.25f * dt
         for (s in shapes) if (!s.held) {
             s.vx += force * 0.8f * dt
             s.spin += force / min(w, h) * 0.4f * dt
@@ -757,9 +757,8 @@ class LavaSim {
     }
 
     /** A long press turns the growing bubble into a special shape (star, candle, key, heart...). */
-    fun holdToShape(pos: Offset) {
-        held?.let { blobs.remove(it) }
-        held = null
+    fun holdToShape(b: Blob, pos: Offset) {
+        blobs.remove(b)
         spawnShape(pos, favorite = true)
     }
 
@@ -873,7 +872,7 @@ class LavaSim {
             return Offset((dx / d + flutter) * f * dt, (dy / d + lift) * f * dt)
         }
         for (b in blobs) {
-            if (!b.alive || b === held) continue
+            if (!b.alive || b.held) continue
             val p = push(b.x, b.y, b.phase, 1f + b.r / m * 2f)
             b.vx += p.x
             b.vy += p.y
@@ -891,38 +890,32 @@ class LavaSim {
         }
     }
 
-    fun startDraw(pos: Offset) {
+    private fun inkCount() = drawing.size + activeStrokes.values.sumOf { it.size }
+
+    fun startDraw(id: Long, pos: Offset) {
         if (w <= 0f) return
-        if (drawing.isEmpty()) drawingStartedAt = clock
-        stroking = true
-        addDrawPoint(pos, force = true)
+        if (drawing.isEmpty() && activeStrokes.isEmpty()) drawingStartedAt = clock
+        activeStrokes[id] = arrayListOf(pos)
     }
 
-    fun moveDraw(pos: Offset) {
-        if (stroking) addDrawPoint(pos, force = false)
-    }
-
-    fun endDraw() {
-        if (!stroking) return
-        stroking = false
-        strokeEndedAt = clock
-    }
-
-    private fun addDrawPoint(pos: Offset, force: Boolean) {
+    fun moveDraw(id: Long, pos: Offset) {
+        val st = activeStrokes[id] ?: return
         val minD = 7f * density
-        val last = drawing.lastOrNull()
-        if (last == null || force) {
-            if (drawing.size < 600) drawing += pos
-            return
-        }
+        val last = st.last()
         val d = hypot(pos.x - last.x, pos.y - last.y)
         if (d < minD) return
         val steps = (d / minD).toInt().coerceIn(1, 40)
         for (i in 1..steps) {
-            if (drawing.size >= 600) return
+            if (inkCount() >= 600) return
             val f = i / steps.toFloat()
-            drawing += Offset(last.x + (pos.x - last.x) * f, last.y + (pos.y - last.y) * f)
+            st += Offset(last.x + (pos.x - last.x) * f, last.y + (pos.y - last.y) * f)
         }
+    }
+
+    fun endDraw(id: Long) {
+        val st = activeStrokes.remove(id) ?: return
+        drawing.addAll(st)
+        strokeEndedAt = clock
     }
 
     private fun finishDrawing() {
@@ -964,32 +957,29 @@ class LavaSim {
     }
 
     /** Long press: a new lava bubble grows under the finger. */
-    fun startHold(pos: Offset) {
-        if (w <= 0f) return
+    fun startHold(pos: Offset): Blob? {
+        if (w <= 0f) return null
         // keep the lamp from getting crowded
         val userBlobs = blobs.filter { it.spawned && it.alive && it.r >= min(w, h) * 0.1f }
         if (userBlobs.size >= 6) userBlobs.first().let { pop(it) }
         val b = Blob(pos.x, pos.y, min(w, h) * 0.2f, rnd(-25f, 25f), Random.nextFloat() * 6.283f)
         b.grow = 0.5f
         b.spawned = true
+        b.held = true
         blobs += b
-        held = b
         listener?.invoke(Haptic.CREATE)
+        return b
     }
 
-    fun moveHold(pos: Offset) {
-        held?.let {
-            it.x = pos.x
-            it.y = pos.y
-        }
+    fun moveHold(b: Blob, pos: Offset) {
+        b.x = pos.x
+        b.y = pos.y
     }
 
-    fun endHold(vx: Float, vy: Float) {
-        held?.let {
-            it.vx = vx.coerceIn(-w * 2f, w * 2f)
-            it.vy = vy.coerceIn(-h * 2f, h * 2f)
-        }
-        held = null
+    fun endHold(b: Blob, vx: Float, vy: Float) {
+        b.held = false
+        b.vx = vx.coerceIn(-w * 2f, w * 2f)
+        b.vy = vy.coerceIn(-h * 2f, h * 2f)
     }
 
     private fun trim() {
@@ -1025,7 +1015,7 @@ class SparkleSim {
     var density = 1f
     var t = 0f
         private set
-    private var holdPos: Offset? = null
+    private val holds = HashMap<Long, Offset>()
 
     fun ensure(width: Float, height: Float, dens: Float) {
         w = width
@@ -1056,7 +1046,7 @@ class SparkleSim {
             }
             if (s.y > 1f) s.y -= 1f
         }
-        holdPos?.let { fountain(it, dt) }
+        for (hp in holds.values) fountain(hp, dt)
 
         val m = min(w, h).coerceAtLeast(1f)
         val chainR = 16f * density
@@ -1216,17 +1206,17 @@ class SparkleSim {
     }
 
     /** Long press: a glitter fountain under the finger. */
-    fun startHold(pos: Offset) {
-        holdPos = pos
+    fun startHold(id: Long, pos: Offset) {
+        holds[id] = pos
         listener?.invoke(Haptic.CREATE)
     }
 
-    fun moveHold(pos: Offset) {
-        if (holdPos != null) holdPos = pos
+    fun moveHold(id: Long, pos: Offset) {
+        if (id in holds) holds[id] = pos
     }
 
-    fun endHold() {
-        holdPos = null
+    fun endHold(id: Long) {
+        holds.remove(id)
     }
 
     private fun fountain(pos: Offset, dt: Float) {
