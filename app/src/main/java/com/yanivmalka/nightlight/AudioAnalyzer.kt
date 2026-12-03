@@ -22,27 +22,30 @@ const val BANDS = 16
  * plus an overall loudness level (0..1). Runs until the calling coroutine is cancelled.
  */
 @SuppressLint("MissingPermission")
-suspend fun runAudioAnalyzer(onData: (bands: FloatArray, level: Float, blow: Float) -> Unit) = withContext(Dispatchers.Default) {
+suspend fun runAudioAnalyzer(onData: (bands: FloatArray, level: Float, blow: Float, blowFromBottom: Float) -> Unit) = withContext(Dispatchers.Default) {
     val rate = 44100
     val n = 1024
     val minBuf = AudioRecord.getMinBufferSize(
         rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
     )
-    val rec = try {
-        AudioRecord(
-            MediaRecorder.AudioSource.MIC, rate,
-            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-            max(minBuf, n * 4)
-        )
+    // Stereo (two microphones, top and bottom) when the phone supports it — used to tell
+    // which end of the phone you're blowing at. Falls back to mono.
+    fun open(mask: Int): AudioRecord? = try {
+        val mb = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        val r = AudioRecord(MediaRecorder.AudioSource.MIC, rate, mask, AudioFormat.ENCODING_PCM_16BIT, max(mb, n * 8))
+        if (r.state == AudioRecord.STATE_INITIALIZED) r else {
+            r.release()
+            null
+        }
     } catch (e: Exception) {
-        return@withContext
+        null
     }
-    if (rec.state != AudioRecord.STATE_INITIALIZED) {
-        rec.release()
-        return@withContext
-    }
+    var channels = 2
+    val rec = open(AudioFormat.CHANNEL_IN_STEREO) ?: open(AudioFormat.CHANNEL_IN_MONO).also { channels = 1 }
+        ?: return@withContext
 
-    val buf = ShortArray(n)
+    val buf = ShortArray(n * channels)
+    var balance = 0f
     val re = FloatArray(n)
     val im = FloatArray(n)
     val smooth = FloatArray(BANDS)
@@ -54,20 +57,29 @@ suspend fun runAudioAnalyzer(onData: (bands: FloatArray, level: Float, blow: Flo
     rec.startRecording()
     try {
         while (isActive) {
+            val total = n * channels
             var read = 0
-            while (read < n && isActive) {
-                val r = rec.read(buf, read, n - read)
+            while (read < total && isActive) {
+                val r = rec.read(buf, read, total - read)
                 if (r <= 0) break
                 read += r
             }
-            if (read < n) {
+            if (read < total) {
                 delay(20)
                 continue
             }
 
             var sum = 0f
+            var sumA = 0f
+            var sumB = 0f
             for (i in 0 until n) {
-                val s = buf[i] / 32768f
+                val s = if (channels == 2) {
+                    val a = buf[2 * i] / 32768f
+                    val b = buf[2 * i + 1] / 32768f
+                    sumA += a * a
+                    sumB += b * b
+                    (a + b) * 0.5f
+                } else buf[i] / 32768f
                 sum += s * s
                 val w = 0.5f - 0.5f * cos(2f * PI.toFloat() * i / (n - 1))
                 re[i] = s * w
@@ -109,8 +121,16 @@ suspend fun runAudioAnalyzer(onData: (bands: FloatArray, level: Float, blow: Flo
             val lowRatio = if (total > 0f) low / total else 0f
             val blowRaw = if (rms > 0.06f && lowRatio > 0.35f) ((rms - 0.06f) / 0.2f).coerceIn(0f, 1f) else 0f
             blow = if (blowRaw > blow) blow * 0.4f + blowRaw * 0.6f else blow * 0.85f
+            // which microphone hears the wind louder (channel 0 = bottom mic on most phones)
+            if (channels == 2 && blowRaw > 0.1f) {
+                val ra = sqrt(sumA)
+                val rb = sqrt(sumB)
+                val bal = (ra - rb) / (ra + rb + 1e-6f)
+                balance = balance * 0.8f + bal * 0.2f
+            }
+            val fromBottom = ((balance + 0.25f) / 0.25f).coerceIn(0f, 1f)
 
-            onData(smooth.copyOf(), smoothLevel, blow)
+            onData(smooth.copyOf(), smoothLevel, blow, fromBottom)
         }
     } finally {
         try {

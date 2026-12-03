@@ -89,12 +89,12 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         val c = Color.hsv(wrapHue(hsv[0] + sh.hueShift), sat, 1f)
         for (part in sh.parts) {
             val center = Offset(sh.x + part[0] * sh.scale, sh.y + part[1] * sh.scale)
-            val r = part[2] * sh.scale * (0.4f + 0.6f * form) * 1.25f
+            val r = part[2] * sh.scale * (0.4f + 0.6f * form) * 1.1f
             if (r < 1f) continue
             drawCircle(
                 brush = Brush.radialGradient(
                     0f to c.copy(alpha = a),
-                    0.65f to c.copy(alpha = 0.9f * a),
+                    0.82f to c.copy(alpha = a),
                     1f to c.copy(alpha = 0f),
                     center = center,
                     radius = r,

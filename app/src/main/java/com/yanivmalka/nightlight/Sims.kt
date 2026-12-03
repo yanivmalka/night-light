@@ -51,6 +51,8 @@ class ShapeBlob(
     var age = 0f
     val wobble = Random.nextFloat() * 6.283f
     var dissolved = false
+    var vx = 0f
+    var vy = 0f
 }
 
 /** Each shape is a set of circles (dx, dy, r) in unit space; y grows downwards. */
@@ -135,6 +137,8 @@ class LavaSim {
     private var drawingStartedAt = 0f
     private var strokeEndedAt = 0f
     private var stroking = false
+    /** After a shake, walls are off for a moment so things can roll off the screen. */
+    private var wallsOff = 0f
 
     fun ensure(width: Float, height: Float, dens: Float) {
         if (width <= 0f || height <= 0f) return
@@ -202,11 +206,20 @@ class LavaSim {
             // lava-lamp flow: slow rise/fall + sideways wander
             b.vx += cos(t * 0.23f + b.phase) * m * 0.025f * k * dt
             b.vy += sin(t * 0.17f + b.phase * 1.3f) * m * 0.035f * k * dt
-            // soft walls
-            if (b.x < 0f) b.vx += -b.x * 2.5f * dt
-            if (b.x > w) b.vx -= (b.x - w) * 2.5f * dt
-            if (b.y < 0f) b.vy += -b.y * 2.5f * dt
-            if (b.y > h) b.vy -= (b.y - h) * 2.5f * dt
+            // soft walls (off for a moment after a shake: blobs roll out and come back later)
+            if (wallsOff <= 0f) {
+                if (b.x < 0f) b.vx += -b.x * 2.5f * dt
+                if (b.x > w) b.vx -= (b.x - w) * 2.5f * dt
+                if (b.y < 0f) b.vy += -b.y * 2.5f * dt
+                if (b.y > h) b.vy -= (b.y - h) * 2.5f * dt
+            } else {
+                val rr = b.r * b.grow
+                if (b.x < -rr || b.x > w + rr || b.y < -rr || b.y > h + rr) {
+                    b.alive = false
+                    b.respawnIn = rnd(2f, 5f)
+                    continue
+                }
+            }
             b.vx *= damp
             b.vy *= damp
             val sp = hypot(b.vx, b.vy)
@@ -218,8 +231,31 @@ class LavaSim {
             b.x += b.vx * dt
             b.y += b.vy * dt
         }
+        if (wallsOff > 0f) wallsOff -= dt
         stepShapes(dt, m)
         stepBubbles(dt, m)
+    }
+
+    /** Shaking the phone flings everything — lava rolls off the screen. [dir] in screen units. */
+    fun shake(dir: Offset, strength: Float) {
+        if (w <= 0f) return
+        val m = min(w, h)
+        val k = m * 2.5f * strength
+        wallsOff = 2.5f
+        for (b in blobs) {
+            if (!b.alive || b === held) continue
+            b.vx += dir.x * k * rnd(0.7f, 1.3f)
+            b.vy += dir.y * k * rnd(0.7f, 1.3f)
+        }
+        for (s in shapes) {
+            s.vx += dir.x * k * 1.4f
+            s.vy += dir.y * k * 1.4f
+        }
+        for (p in bubbles) {
+            p.vx += dir.x * k * 1.5f
+            p.vy += dir.y * k * 1.5f
+        }
+        listener?.invoke(Haptic.SPLASH)
     }
 
     private fun stepShapes(dt: Float, m: Float) {
@@ -229,6 +265,15 @@ class LavaSim {
             s.age += dt
             s.y -= m * 0.02f * dt
             s.x += sin(s.age * 0.8f + s.wobble) * m * 0.01f * dt
+            s.x += s.vx * dt
+            s.y += s.vy * dt
+            val sd = exp(-0.8f * dt)
+            s.vx *= sd
+            s.vy *= sd
+            if (s.x < -s.scale * 3f || s.x > w + s.scale * 3f || s.y < -s.scale * 3f || s.y > h + s.scale * 3f) {
+                iter.remove()
+                continue
+            }
             if (!s.dissolved && s.age > s.life - 1.2f) {
                 s.dissolved = true
                 for (p in s.parts) {
@@ -287,7 +332,7 @@ class LavaSim {
         var idx = Random.nextInt(SHAPES.size)
         if (idx == lastShape) idx = (idx + 1) % SHAPES.size
         lastShape = idx
-        val scale = min(w, h) * 0.24f
+        val scale = min(w, h) * 0.15f
         val x = pos.x.coerceIn(scale, (w - scale).coerceAtLeast(scale))
         val y = pos.y.coerceIn(scale, (h - scale).coerceAtLeast(scale))
         shapes += ShapeBlob(SHAPES[idx], x, y, scale, rnd(-20f, 20f))
@@ -360,11 +405,11 @@ class LavaSim {
      * Blowing on the microphone (bottom of the phone): things near it fly away,
      * fluttering like cotton wool. [strength] is 0..1.
      */
-    fun blow(strength: Float, dt: Float) {
+    fun blow(strength: Float, dt: Float, fromBottom: Float = 1f) {
         if (w <= 0f || strength <= 0.02f) return
         val m = min(w, h)
         val sx = w / 2f
-        val sy = h + m * 0.1f
+        val sy = -m * 0.1f + (h + m * 0.2f) * fromBottom
         val reach = h * 0.75f
         fun push(x: Float, y: Float, seed: Float, mass: Float): Offset {
             val dx = x - sx
@@ -373,7 +418,8 @@ class LavaSim {
             val fall = exp(-d / reach)
             val f = strength * fall * m * 9f / mass
             val flutter = sin(t * 7f + seed) * 0.6f
-            return Offset((dx / d + flutter) * f * dt, (dy / d - 0.3f) * f * dt)
+            val lift = if (fromBottom > 0.5f) -0.3f else 0.3f
+            return Offset((dx / d + flutter) * f * dt, (dy / d + lift) * f * dt)
         }
         for (b in blobs) {
             if (!b.alive || b === held) continue
@@ -386,10 +432,11 @@ class LavaSim {
             p.vx += f.x
             p.vy += f.y
         }
+        // drawings and funny shapes fly away like paper in the wind
         for (s in shapes) {
-            val f = push(s.x, s.y, s.wobble, 3f)
-            s.x += f.x * dt * 2f
-            s.y += f.y * dt * 2f
+            val f = push(s.x, s.y, s.wobble, 1.2f)
+            s.vx += f.x
+            s.vy += f.y
         }
     }
 
@@ -653,10 +700,10 @@ class SparkleSim {
     }
 
     /** Blowing on the microphone scatters nearby sparkles like dandelion fluff. */
-    fun blow(strength: Float, dt: Float) {
+    fun blow(strength: Float, dt: Float, fromBottom: Float = 1f) {
         if (w <= 0f || h <= 0f || strength <= 0.02f) return
         val sx = 0.5f
-        val sy = 1.05f
+        val sy = -0.05f + 1.1f * fromBottom
         for (s in stars) {
             if (!s.alive) continue
             val dx = s.x - sx
@@ -676,6 +723,28 @@ class SparkleSim {
             p.vx += (dx / d + sin(t * 8f + p.wobble) * 0.6f) * f * dt
             p.vy += (dy / d - 0.3f) * f * dt
         }
+    }
+
+    /** Shaking the phone sends the sparkles tumbling off the screen; new ones fade in later. */
+    fun shake(dir: Offset, strength: Float) {
+        if (w <= 0f) return
+        val m = min(w, h)
+        for (s in stars) {
+            if (!s.alive || Random.nextFloat() > 0.75f) continue
+            s.alive = false
+            s.respawnIn = rnd(2f, 6f)
+            val sp = m * strength * rnd(1.5f, 3f)
+            bits += Particle(
+                s.x * w, s.y * h, dir.x * sp + rnd(-60f, 60f), dir.y * sp + rnd(-60f, 60f),
+                r = density * rnd(1.2f, 3f), maxLife = rnd(0.8f, 1.6f), hueShift = s.hueShift,
+            )
+        }
+        for (p in bits) {
+            p.vx += dir.x * m * 2f * strength
+            p.vy += dir.y * m * 2f * strength
+        }
+        while (bits.size > 1000) bits.removeAt(0)
+        listener?.invoke(Haptic.SMALL)
     }
 
     /** Long press: a glitter fountain under the finger. */

@@ -168,8 +168,10 @@ class Worker(var x: Float, var dir: Float, val speed: Float, var minX: Float, va
 }
 
 /** A drifting cloud. kind: 0 puff, 1 happy face, 2 the child's name. */
-class Cloud(var x: Float, val y: Float, val size: Float, val kind: Int, val text: String = "") {
+class Cloud(var x: Float, var y: Float, val size: Float, val kind: Int, val text: String = "") {
     var age = 0f
+    var vx = 0f
+    var vy = 0f
     val life = if (kind == 2) 28f else 24f
     val speed = rr(0.012f, 0.025f) * (if (Random.nextBoolean()) 1f else -1f)
     val puffs = Array(Random.nextInt(6, 10)) {
@@ -350,8 +352,12 @@ class WorldSim {
         while (ci.hasNext()) {
             val c = ci.next()
             c.age += dt
-            c.x += c.speed * w * dt
-            if (c.age >= c.life) ci.remove()
+            c.x += c.speed * w * dt + c.vx * dt
+            c.y += c.vy * dt
+            val cd = exp(-0.7f * dt)
+            c.vx *= cd
+            c.vy *= cd
+            if (c.age >= c.life || c.x < -w * 0.8f || c.x > w * 1.8f || c.y < -h * 0.5f || c.y > h * 1.5f) ci.remove()
         }
         val fi = flocks.iterator()
         while (fi.hasNext()) {
@@ -362,6 +368,19 @@ class WorldSim {
     }
 
     /** Fruit pickers walk to a tree full of fruit and fill their baskets. */
+    /** Shaking rolls the clouds (and passing creatures) off the screen. */
+    fun shake(dir: Offset, strength: Float) {
+        val m = min(w, h)
+        for (c in clouds) {
+            c.vx += dir.x * m * 3f * strength
+            c.vy += dir.y * m * 3f * strength
+        }
+        for (s in swimmers) {
+            s.x += dir.x * m * 0.3f * strength
+            s.y += dir.y * m * 0.3f * strength
+        }
+    }
+
     private fun stepPickers(dt: Float) {
         pickerCooldown -= dt
         if (pickerCooldown > 0f) return

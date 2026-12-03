@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -185,6 +186,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var bands by remember { mutableStateOf(FloatArray(BANDS)) }
     var level by remember { mutableFloatStateOf(0f) }
     var blowLevel by remember { mutableFloatStateOf(0f) }
+    var blowFrom by remember { mutableFloatStateOf(1f) }
+    var shakeOn by remember { mutableStateOf(prefs.getBoolean("shake", true)) }
     var drawMode by remember { mutableStateOf(prefs.getBoolean("drawMode", false)) }
     var blowOn by remember { mutableStateOf(prefs.getBoolean("blow", true)) }
     val lavaSim = remember { LavaSim() }
@@ -250,6 +253,42 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
     BackHandler(enabled = !controlsVisible) { controlsVisible = true }
 
+    // Shake the phone: lava, clouds and sparkles roll off the screen
+    DisposableEffect(shakeOn) {
+        val sm = context.getSystemService(Context.SENSOR_SERVICE) as? android.hardware.SensorManager
+        val acc = sm?.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+        var lastShake = 0L
+        val listener = object : android.hardware.SensorEventListener {
+            override fun onSensorChanged(e: android.hardware.SensorEvent) {
+                val ax = e.values[0]
+                val ay = e.values[1]
+                val az = e.values[2]
+                val g = kotlin.math.sqrt(ax * ax + ay * ay + az * az)
+                val extra = g - 9.81f
+                val now = android.os.SystemClock.uptimeMillis()
+                if (extra > 9f && now - lastShake > 350L) {
+                    lastShake = now
+                    // content keeps moving the other way (inertia): screen x = -ax, screen y = +ay
+                    val len = kotlin.math.sqrt(ax * ax + ay * ay).coerceAtLeast(0.1f)
+                    val dir = Offset(-ax / len, ay / len)
+                    val strength = (extra / 15f).coerceIn(0.4f, 1.5f)
+                    when (mode) {
+                        Mode.LAVA -> {
+                            lavaSim.shake(dir, strength)
+                            worldSim.shake(dir, strength)
+                        }
+                        Mode.SPARKLE -> sparkleSim.shake(dir, strength)
+                        else -> {}
+                    }
+                }
+            }
+
+            override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) {}
+        }
+        if (shakeOn && acc != null) sm?.registerListener(listener, acc, android.hardware.SensorManager.SENSOR_DELAY_GAME)
+        onDispose { sm?.unregisterListener(listener) }
+    }
+
     LaunchedEffect(Unit) {
         delay(3_000)
         while (isActive) {
@@ -304,10 +343,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     worldSim.childName = childName
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode, autoCreatures, worldOn) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode, autoCreatures, worldOn, shakeOn) {
         prefs.edit()
             .putBoolean("haptics", hapticsOn)
             .putBoolean("blow", blowOn)
+            .putBoolean("shake", shakeOn)
             .putBoolean("drawMode", drawMode)
             .putBoolean("creatures", autoCreatures)
             .putBoolean("world", worldOn)
@@ -350,10 +390,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     val listening = hasMic && (mode == Mode.MUSIC || musicReact || (blowOn && interactive))
     LaunchedEffect(listening) {
         if (listening) {
-            runAudioAnalyzer { b, l, bl ->
+            runAudioAnalyzer { b, l, bl, from ->
                 bands = b
                 level = l
                 blowLevel = bl
+                blowFrom = from
             }
         }
     }
@@ -410,7 +451,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 val speed = bpm / 30f
                 when (mode) {
                     Mode.LAVA -> {
-                        if (blowOn && hasMic) lavaSim.blow(blowLevel, dt)
+                        if (blowOn && hasMic) lavaSim.blow(blowLevel, dt, blowFrom)
                         lavaSim.step(dt, speed, musicLevel)
                         val calm = wind < 0.3f
                         worldSim.step(dt, autoCreatures && calm, worldOn && calm)
@@ -426,7 +467,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         }
                     }
                     Mode.SPARKLE -> {
-                        if (blowOn && hasMic) sparkleSim.blow(blowLevel, dt)
+                        if (blowOn && hasMic) sparkleSim.blow(blowLevel, dt, blowFrom)
                         sparkleSim.step(dt, speed, musicLevel)
                         beatCooldown -= dt
                         if (reacting && bass > 0.7f && bass - prevBass > 0.12f && beatCooldown <= 0f) {
@@ -824,7 +865,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     }
                     if (blowOn) {
                         Text(
-                            if (hasMic) "נשפו על המיקרופון בתחתית הטלפון — מה שקרוב אליו יעוף"
+                            if (hasMic) "נשפו על הטלפון — מה שקרוב לנשיפה עף לצד השני, גם ציורים וצורות (בטלפונים עם שני מיקרופונים מזהה אם נושפים מלמטה או מלמעלה)"
                             else "צריך הרשאת מיקרופון — הקש כאן לאישור",
                             color = Color(0x99FFFFFF),
                             fontSize = 12.sp,
@@ -832,6 +873,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 .padding(top = 6.dp)
                                 .clickable(enabled = !hasMic) { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                         )
+                    }
+                    Row(Modifier.padding(top = 8.dp)) {
+                        Chip(if (shakeOn) "📳 ניעור מגלגל החוצה: פועל" else "📳 ניעור מגלגל החוצה: כבוי", selected = shakeOn) { shakeOn = !shakeOn }
                     }
                     SectionTitle("רטט במגע")
                     Row {
