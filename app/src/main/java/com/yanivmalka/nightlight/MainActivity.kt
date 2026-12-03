@@ -168,6 +168,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var bands by remember { mutableStateOf(FloatArray(BANDS)) }
     var level by remember { mutableFloatStateOf(0f) }
     var blowLevel by remember { mutableFloatStateOf(0f) }
+    var drawMode by remember { mutableStateOf(prefs.getBoolean("drawMode", false)) }
     var blowOn by remember { mutableStateOf(prefs.getBoolean("blow", true)) }
     val lavaSim = remember { LavaSim() }
     val sparkleSim = remember { SparkleSim() }
@@ -225,10 +226,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode) {
         prefs.edit()
             .putBoolean("haptics", hapticsOn)
             .putBoolean("blow", blowOn)
+            .putBoolean("drawMode", drawMode)
             .putFloat("hapticStrength", hapticStrength)
             .putBoolean("autoColor", autoColor)
             .putBoolean("musicReact", musicReact)
@@ -384,7 +386,20 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 if (lava) lavaSim.tap(p0) else sparkleSim.tap(p0)
                             }
                         }
-                        2 -> {
+                        2 -> if (drawMode) {
+                            // Drawing: lava line becomes a cloud; sparkles leave a glitter line
+                            if (lava) lavaSim.startDraw(p0) else sparkleSim.drawAt(p0)
+                            var pos = last
+                            while (true) {
+                                if (lava) lavaSim.moveDraw(pos) else sparkleSim.drawAt(pos)
+                                val ev = awaitPointerEvent()
+                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                c.consume()
+                                pos = c.position
+                            }
+                            if (lava) lavaSim.endDraw()
+                        } else {
                             var prev = p0
                             var pos = last
                             while (true) {
@@ -612,6 +627,21 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 }
 
                 if (interactive) {
+                    SectionTitle("ציור")
+                    Row {
+                        Chip(if (drawMode) "✏️ ציור באצבע: פועל" else "✏️ ציור באצבע: כבוי", selected = drawMode) {
+                            drawMode = !drawMode
+                        }
+                    }
+                    if (drawMode) {
+                        Text(
+                            if (mode == Mode.LAVA) "ציירו באצבע — כשעוזבים, יש שנייה להוסיף עוד קו, ואז הציור הופך לענן לבה שמרחף ומתפרק לבועות (עד 10 שניות ציור)"
+                            else "ציירו באצבע קו של נצנצים שנופל לאט ונעלם",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
                     SectionTitle("נשיפה")
                     Row {
                         Chip(if (blowOn) "🌬 נשיפה מעיפה: פועל" else "🌬 נשיפה מעיפה: כבוי", selected = blowOn) {

@@ -72,7 +72,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
     }
     // Funny shapes (double tap): soft lava clouds that form, float and dissolve
     for (sh in sim.shapes) {
-        val form = (sh.age / 1.2f).coerceIn(0f, 1f)
+        val form = (sh.age / sh.formTime).coerceIn(0f, 1f)
         val fadeOut = ((sh.life - sh.age) / 1.2f).coerceIn(0f, 1f)
         val a = form * fadeOut
         if (a <= 0f) continue
@@ -91,6 +91,22 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
                 ),
                 radius = r,
                 center = center,
+            )
+        }
+    }
+    // A drawing in progress: a glowing lava line under the finger
+    if (sim.drawing.isNotEmpty()) {
+        val c = Color.hsv(hsv[0], sat, 1f)
+        val r = 14.dp.toPx()
+        for (pt in sim.drawing) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(c.copy(alpha = 0.95f), c.copy(alpha = 0.5f), c.copy(alpha = 0f)),
+                    center = pt,
+                    radius = r,
+                ),
+                radius = r,
+                center = pt,
             )
         }
     }

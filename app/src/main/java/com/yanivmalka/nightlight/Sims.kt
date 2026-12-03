@@ -39,9 +39,16 @@ class Blob(var x: Float, var y: Float, var r: Float, val hueShift: Float, val ph
 }
 
 /** A lava "cloud" that briefly takes a funny shape — like shapes you spot in clouds. */
-class ShapeBlob(val parts: Array<FloatArray>, var x: Float, var y: Float, val scale: Float, val hueShift: Float) {
+class ShapeBlob(
+    val parts: Array<FloatArray>,
+    var x: Float,
+    var y: Float,
+    val scale: Float,
+    val hueShift: Float,
+    val life: Float = 7.5f,
+    val formTime: Float = 1.2f,
+) {
     var age = 0f
-    val life = 7.5f
     val wobble = Random.nextFloat() * 6.283f
     var dissolved = false
 }
@@ -122,6 +129,13 @@ class LavaSim {
     private var held: Blob? = null
     private var lastShape = -1
 
+    // Finger drawing that turns into a lava cloud
+    val drawing = ArrayList<Offset>()
+    private var clock = 0f // real seconds
+    private var drawingStartedAt = 0f
+    private var strokeEndedAt = 0f
+    private var stroking = false
+
     fun ensure(width: Float, height: Float, dens: Float) {
         if (width <= 0f || height <= 0f) return
         density = dens
@@ -149,6 +163,16 @@ class LavaSim {
         if (w <= 0f) return
         val k = speed * (1f + 0.8f * music)
         t += dt * k
+        clock += dt
+        if (drawing.isNotEmpty()) {
+            // lifting the finger leaves a short pause to add more lines, then it comes alive
+            if (!stroking && clock - strokeEndedAt > 1.2f) finishDrawing()
+            // drawing time is limited
+            else if (clock - drawingStartedAt > 10f) {
+                stroking = false
+                finishDrawing()
+            }
+        }
         val m = min(w, h)
         val damp = exp(-0.9f * dt)
         val iterB = blobs.iterator()
@@ -210,7 +234,8 @@ class LavaSim {
                 for (p in s.parts) {
                     val cx = s.x + p[0] * s.scale
                     val cy = s.y + p[1] * s.scale
-                    burstBubbles(cx, cy, p[2] * s.scale, (6 + p[2] * 40).toInt(), s.hueShift)
+                    val perPart = (6 + p[2] * 40).toInt().coerceAtMost((320 / s.parts.size).coerceAtLeast(2))
+                    burstBubbles(cx, cy, p[2] * s.scale, perPart, s.hueShift)
                 }
             }
             if (s.age >= s.life) iter.remove()
@@ -366,6 +391,61 @@ class LavaSim {
             s.x += f.x * dt * 2f
             s.y += f.y * dt * 2f
         }
+    }
+
+    fun startDraw(pos: Offset) {
+        if (w <= 0f) return
+        if (drawing.isEmpty()) drawingStartedAt = clock
+        stroking = true
+        addDrawPoint(pos, force = true)
+    }
+
+    fun moveDraw(pos: Offset) {
+        if (stroking) addDrawPoint(pos, force = false)
+    }
+
+    fun endDraw() {
+        if (!stroking) return
+        stroking = false
+        strokeEndedAt = clock
+    }
+
+    private fun addDrawPoint(pos: Offset, force: Boolean) {
+        val minD = 7f * density
+        val last = drawing.lastOrNull()
+        if (last == null || force) {
+            if (drawing.size < 600) drawing += pos
+            return
+        }
+        val d = hypot(pos.x - last.x, pos.y - last.y)
+        if (d < minD) return
+        val steps = (d / minD).toInt().coerceIn(1, 40)
+        for (i in 1..steps) {
+            if (drawing.size >= 600) return
+            val f = i / steps.toFloat()
+            drawing += Offset(last.x + (pos.x - last.x) * f, last.y + (pos.y - last.y) * f)
+        }
+    }
+
+    private fun finishDrawing() {
+        if (drawing.isEmpty()) return
+        var cx = 0f
+        var cy = 0f
+        for (p in drawing) {
+            cx += p.x
+            cy += p.y
+        }
+        cx /= drawing.size
+        cy /= drawing.size
+        val unit = 100f
+        val r = 12f * density / unit
+        val parts = Array(drawing.size) { i ->
+            floatArrayOf((drawing[i].x - cx) / unit, (drawing[i].y - cy) / unit, r)
+        }
+        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 9f, formTime = 0.25f)
+        if (shapes.size > 4) shapes.removeAt(0)
+        drawing.clear()
+        listener?.invoke(Haptic.CREATE)
     }
 
     /** Long press: a new lava bubble grows under the finger. */
@@ -559,6 +639,17 @@ class SparkleSim {
                 r = density * rnd(1f, 2.8f), maxLife = rnd(0.6f, 1.4f), hueShift = rnd(-30f, 30f),
             )
         }
+    }
+
+    /** Drawing with the finger leaves a line of glitter that slowly drifts and fades. */
+    fun drawAt(pos: Offset) {
+        repeat(2) {
+            bits += Particle(
+                pos.x + rnd(-4f, 4f) * density, pos.y + rnd(-4f, 4f) * density, rnd(-8f, 8f), rnd(-8f, 8f),
+                r = density * rnd(1.2f, 3f), maxLife = rnd(3.5f, 6f), hueShift = rnd(-30f, 30f),
+            )
+        }
+        while (bits.size > 1000) bits.removeAt(0)
     }
 
     /** Blowing on the microphone scatters nearby sparkles like dandelion fluff. */
