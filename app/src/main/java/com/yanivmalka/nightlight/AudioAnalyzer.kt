@@ -57,14 +57,14 @@ suspend fun runAudioAnalyzer(onData: (bands: FloatArray, level: Float, blow: Flo
     rec.startRecording()
     try {
         while (isActive) {
-            val total = n * channels
+            val need = n * channels
             var read = 0
-            while (read < total && isActive) {
-                val r = rec.read(buf, read, total - read)
+            while (read < need && isActive) {
+                val r = rec.read(buf, read, need - read)
                 if (r <= 0) break
                 read += r
             }
-            if (read < total) {
+            if (read < need) {
                 delay(20)
                 continue
             }
