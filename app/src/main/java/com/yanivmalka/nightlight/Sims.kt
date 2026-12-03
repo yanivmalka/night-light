@@ -917,9 +917,6 @@ class SparkleSim {
     }
 
     fun drag(pos: Offset, delta: Offset) {
-        for (s in shapes) {
-            if (s.shield > 0f && !s.held && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR) scare(s, pos)
-        }
         if (popStarsNear(pos, 34f * density, 1) > 0) listener?.invoke(Haptic.SMALL)
         if (Random.nextFloat() < 0.6f) {
             bits += Particle(
