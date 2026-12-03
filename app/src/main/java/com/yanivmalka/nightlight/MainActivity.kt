@@ -167,6 +167,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var musicReact by remember { mutableStateOf(prefs.getBoolean("musicReact", false)) }
     var bands by remember { mutableStateOf(FloatArray(BANDS)) }
     var level by remember { mutableFloatStateOf(0f) }
+    var blowLevel by remember { mutableFloatStateOf(0f) }
+    var blowOn by remember { mutableStateOf(prefs.getBoolean("blow", true)) }
     val lavaSim = remember { LavaSim() }
     val sparkleSim = remember { SparkleSim() }
     // Smoothed music values used by every mode (0 when music reaction is off)
@@ -223,9 +225,10 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn) {
         prefs.edit()
             .putBoolean("haptics", hapticsOn)
+            .putBoolean("blow", blowOn)
             .putFloat("hapticStrength", hapticStrength)
             .putBoolean("autoColor", autoColor)
             .putBoolean("musicReact", musicReact)
@@ -259,12 +262,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Music analyzer runs only in music mode
-    val listening = hasMic && (mode == Mode.MUSIC || musicReact)
+    val listening = hasMic && (mode == Mode.MUSIC || musicReact || (blowOn && interactive))
     LaunchedEffect(listening) {
         if (listening) {
-            runAudioAnalyzer { b, l ->
+            runAudioAnalyzer { b, l, bl ->
                 bands = b
                 level = l
+                blowLevel = bl
             }
         }
     }
@@ -311,8 +315,12 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
                 val speed = bpm / 30f
                 when (mode) {
-                    Mode.LAVA -> lavaSim.step(dt, speed, musicLevel)
+                    Mode.LAVA -> {
+                        if (blowOn && hasMic) lavaSim.blow(blowLevel, dt)
+                        lavaSim.step(dt, speed, musicLevel)
+                    }
                     Mode.SPARKLE -> {
+                        if (blowOn && hasMic) sparkleSim.blow(blowLevel, dt)
                         sparkleSim.step(dt, speed, musicLevel)
                         beatCooldown -= dt
                         if (reacting && bass > 0.7f && bass - prevBass > 0.12f && beatCooldown <= 0f) {
@@ -604,6 +612,24 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 }
 
                 if (interactive) {
+                    SectionTitle("נשיפה")
+                    Row {
+                        Chip(if (blowOn) "🌬 נשיפה מעיפה: פועל" else "🌬 נשיפה מעיפה: כבוי", selected = blowOn) {
+                            blowOn = !blowOn
+                            if (blowOn && !hasMic) micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                    if (blowOn) {
+                        Text(
+                            if (hasMic) "נשפו על המיקרופון בתחתית הטלפון — מה שקרוב אליו יעוף"
+                            else "צריך הרשאת מיקרופון — הקש כאן לאישור",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .clickable(enabled = !hasMic) { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        )
+                    }
                     SectionTitle("רטט במגע")
                     Row {
                         Chip(if (hapticsOn) "📳 רטט: פועל" else "📳 רטט: כבוי", selected = hapticsOn) {

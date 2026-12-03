@@ -331,6 +331,43 @@ class LavaSim {
         }
     }
 
+    /**
+     * Blowing on the microphone (bottom of the phone): things near it fly away,
+     * fluttering like cotton wool. [strength] is 0..1.
+     */
+    fun blow(strength: Float, dt: Float) {
+        if (w <= 0f || strength <= 0.02f) return
+        val m = min(w, h)
+        val sx = w / 2f
+        val sy = h + m * 0.1f
+        val reach = h * 0.75f
+        fun push(x: Float, y: Float, seed: Float, mass: Float): Offset {
+            val dx = x - sx
+            val dy = y - sy
+            val d = hypot(dx, dy).coerceAtLeast(1f)
+            val fall = exp(-d / reach)
+            val f = strength * fall * m * 9f / mass
+            val flutter = sin(t * 7f + seed) * 0.6f
+            return Offset((dx / d + flutter) * f * dt, (dy / d - 0.3f) * f * dt)
+        }
+        for (b in blobs) {
+            if (!b.alive || b === held) continue
+            val p = push(b.x, b.y, b.phase, 1f + b.r / m * 2f)
+            b.vx += p.x
+            b.vy += p.y
+        }
+        for (p in bubbles) {
+            val f = push(p.x, p.y, p.wobble, 0.5f)
+            p.vx += f.x
+            p.vy += f.y
+        }
+        for (s in shapes) {
+            val f = push(s.x, s.y, s.wobble, 3f)
+            s.x += f.x * dt * 2f
+            s.y += f.y * dt * 2f
+        }
+    }
+
     /** Long press: a new lava bubble grows under the finger. */
     fun startHold(pos: Offset) {
         if (w <= 0f) return
@@ -378,6 +415,8 @@ class Star(
     var alive = true
     var respawnIn = 0f
     var fadeIn = 1f
+    var vx = 0f // normalized units per second (blown by wind)
+    var vy = 0f
 }
 
 class SparkleSim {
@@ -410,6 +449,16 @@ class SparkleSim {
             }
             if (s.fadeIn < 1f) s.fadeIn = min(1f, s.fadeIn + dt * 0.5f)
             s.y += dt * 0.004f * s.speed * k
+            if (s.vx != 0f || s.vy != 0f) {
+                s.x += s.vx * dt
+                s.y += s.vy * dt
+                val sd = exp(-1.5f * dt)
+                s.vx *= sd
+                s.vy *= sd
+                if (s.x < 0f) s.x += 1f
+                if (s.x > 1f) s.x -= 1f
+                if (s.y < 0f) s.y += 1f
+            }
             if (s.y > 1f) s.y -= 1f
         }
         holdPos?.let { fountain(it, dt) }
@@ -509,6 +558,32 @@ class SparkleSim {
                 pos.x, pos.y, delta.x * rnd(3f, 8f) + rnd(-40f, 40f), delta.y * rnd(3f, 8f) + rnd(-40f, 40f),
                 r = density * rnd(1f, 2.8f), maxLife = rnd(0.6f, 1.4f), hueShift = rnd(-30f, 30f),
             )
+        }
+    }
+
+    /** Blowing on the microphone scatters nearby sparkles like dandelion fluff. */
+    fun blow(strength: Float, dt: Float) {
+        if (w <= 0f || h <= 0f || strength <= 0.02f) return
+        val sx = 0.5f
+        val sy = 1.05f
+        for (s in stars) {
+            if (!s.alive) continue
+            val dx = s.x - sx
+            val dy = (s.y - sy) * (h / w)
+            val d = hypot(dx, dy).coerceAtLeast(0.01f)
+            val f = strength * exp(-d / 0.7f) * 2.2f / s.size * 3f
+            val flutter = sin(t * 6f + s.phase) * 0.7f
+            s.vx += (dx / d + flutter) * f * dt
+            s.vy += (dy / d - 0.3f) * f * dt
+        }
+        val m = min(w, h)
+        for (p in bits) {
+            val dx = p.x - w * sx
+            val dy = p.y - h * sy
+            val d = hypot(dx, dy).coerceAtLeast(1f)
+            val f = strength * exp(-d / (h * 0.7f)) * m * 8f
+            p.vx += (dx / d + sin(t * 8f + p.wobble) * 0.6f) * f * dt
+            p.vy += (dy / d - 0.3f) * f * dt
         }
     }
 

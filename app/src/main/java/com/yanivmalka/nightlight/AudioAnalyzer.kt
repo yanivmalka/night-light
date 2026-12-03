@@ -22,7 +22,7 @@ const val BANDS = 16
  * plus an overall loudness level (0..1). Runs until the calling coroutine is cancelled.
  */
 @SuppressLint("MissingPermission")
-suspend fun runAudioAnalyzer(onData: (FloatArray, Float) -> Unit) = withContext(Dispatchers.Default) {
+suspend fun runAudioAnalyzer(onData: (bands: FloatArray, level: Float, blow: Float) -> Unit) = withContext(Dispatchers.Default) {
     val rate = 44100
     val n = 1024
     val minBuf = AudioRecord.getMinBufferSize(
@@ -48,6 +48,7 @@ suspend fun runAudioAnalyzer(onData: (FloatArray, Float) -> Unit) = withContext(
     val smooth = FloatArray(BANDS)
     var smoothLevel = 0f
     var peak = 2f
+    var blow = 0f
     val maxBin = n / 2
 
     rec.startRecording()
@@ -96,7 +97,20 @@ suspend fun runAudioAnalyzer(onData: (FloatArray, Float) -> Unit) = withContext(
             }
             val rms = sqrt(sum / n)
             smoothLevel = smoothLevel * 0.8f + (rms * 6f).coerceIn(0f, 1f) * 0.2f
-            onData(smooth.copyOf(), smoothLevel)
+
+            // Blowing on the mic = loud rumble concentrated in the lowest frequencies
+            var low = 0f
+            var total = 0f
+            for (k in 1 until maxBin) {
+                val mag = sqrt(re[k] * re[k] + im[k] * im[k])
+                total += mag
+                if (k <= 12) low += mag
+            }
+            val lowRatio = if (total > 0f) low / total else 0f
+            val blowRaw = if (rms > 0.06f && lowRatio > 0.35f) ((rms - 0.06f) / 0.2f).coerceIn(0f, 1f) else 0f
+            blow = if (blowRaw > blow) blow * 0.4f + blowRaw * 0.6f else blow * 0.85f
+
+            onData(smooth.copyOf(), smoothLevel, blow)
         }
     } finally {
         try {
