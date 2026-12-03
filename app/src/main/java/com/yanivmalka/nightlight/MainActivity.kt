@@ -188,7 +188,12 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var blowLevel by remember { mutableFloatStateOf(0f) }
     var blowFrom by remember { mutableFloatStateOf(1f) }
     var shakeOn by remember { mutableStateOf(prefs.getBoolean("shake", true)) }
-    var drawMode by remember { mutableStateOf(prefs.getBoolean("drawMode", false)) }
+    // Drawing: 0 off (dragging pushes), 1 always draw, 2 a ✏️ button on the screen switches drawing on/off
+    var drawControl by remember {
+        mutableStateOf(prefs.getInt("drawControl", if (prefs.getBoolean("drawMode", false)) 1 else 2))
+    }
+    var drawActive by remember { mutableStateOf(false) }
+    val drawMode = drawControl == 1 || (drawControl == 2 && drawActive)
     var blowOn by remember { mutableStateOf(prefs.getBoolean("blow", true)) }
     val lavaSim = remember { LavaSim() }
     val sparkleSim = remember { SparkleSim() }
@@ -343,12 +348,12 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     worldSim.childName = childName
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode, autoCreatures, worldOn, shakeOn) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawControl, autoCreatures, worldOn, shakeOn) {
         prefs.edit()
             .putBoolean("haptics", hapticsOn)
             .putBoolean("blow", blowOn)
             .putBoolean("shake", shakeOn)
-            .putBoolean("drawMode", drawMode)
+            .putInt("drawControl", drawControl)
             .putBoolean("creatures", autoCreatures)
             .putBoolean("world", worldOn)
             .putFloat("hapticStrength", hapticStrength)
@@ -504,6 +509,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     val p0 = down.position
                     // the small menu button in the corner handles its own taps
                     if (!controlsVisible && p0.x < menuZone && p0.y < menuZone) return@awaitEachGesture
+                    // ...and so does the ✏️ drawing button in the bottom corner
+                    if (!controlsVisible && drawControl == 2 && p0.x < menuZone && p0.y > size.height - menuZone) return@awaitEachGesture
                     if (!interactive || controlsVisible) {
                         if (waitForUpOrCancellation() != null) controlsVisible = !controlsVisible
                         return@awaitEachGesture
@@ -683,6 +690,25 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             }
         }
 
+        if (!controlsVisible && interactive && drawControl == 2) {
+            Box(
+                Modifier
+                    .align(AbsoluteAlignment.BottomLeft)
+                    .padding(14.dp)
+                    .navigationBarsPadding()
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(if (drawActive) Color(0xFFFFC46B) else Color(0x33FFFFFF))
+                    .clickable {
+                        drawActive = !drawActive
+                        feedback(Haptic.SMALL)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("✏️", fontSize = 22.sp)
+            }
+        }
+
         if (!controlsVisible && sleepEndAt != 0L) {
             Text(
                 text = formatRemaining(remainingSec),
@@ -842,12 +868,26 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 }
                 if (interactive) {
                     SectionTitle("ציור")
-                    Row {
-                        Chip(if (drawMode) "✏️ ציור באצבע: פועל" else "✏️ ציור באצבע: כבוי", selected = drawMode) {
-                            drawMode = !drawMode
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf("כבוי", "✏️ תמיד ציור", "✏️ כפתור על המסך").forEachIndexed { i, label ->
+                            Chip(label, selected = drawControl == i) {
+                                drawControl = i
+                                drawActive = false
+                            }
                         }
                     }
-                    if (drawMode) {
+                    if (drawControl == 2) {
+                        Text(
+                            "כפתור ✏️ יופיע בפינה התחתונה של המסך — לחיצה עליו מפעילה ומכבה ציור.",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    if (drawControl != 0) {
                         Text(
                             if (mode == Mode.LAVA) "ציירו באצבע — כשעוזבים, יש שנייה להוסיף עוד קו, ואז הציור הופך לענן לבה שמרחף ומתפרק לבועות (עד 10 שניות ציור)"
                             else "ציירו באצבע קו של נצנצים שנופל לאט ונעלם",
