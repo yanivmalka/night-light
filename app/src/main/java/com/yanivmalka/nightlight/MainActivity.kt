@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +53,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -69,7 +71,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.exp
+import kotlin.random.Random
 import kotlinx.coroutines.isActive
 import kotlin.math.sin
 
@@ -115,6 +122,21 @@ private val presetColors = listOf(
 
 private val sleepOptions = listOf(0, 5, 15, 30, 60, 90)
 
+/** Palettes for the automatic color mode: (hue, saturation). */
+private val calmPalette = listOf(
+    floatArrayOf(30f, 0.85f), floatArrayOf(40f, 0.7f), floatArrayOf(270f, 0.6f), floatArrayOf(225f, 0.65f),
+    floatArrayOf(185f, 0.6f), floatArrayOf(345f, 0.55f), floatArrayOf(20f, 0.9f), floatArrayOf(160f, 0.5f),
+)
+private val vividPalette = listOf(
+    floatArrayOf(0f, 0.95f), floatArrayOf(25f, 1f), floatArrayOf(320f, 0.9f), floatArrayOf(50f, 0.95f),
+    floatArrayOf(285f, 0.9f), floatArrayOf(200f, 0.95f), floatArrayOf(130f, 0.85f),
+)
+
+private class TapMemo {
+    var at = 0L
+    var pos = Offset.Zero
+}
+
 @Composable
 fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) {
     val context = LocalContext.current
@@ -154,10 +176,47 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var animT by remember { mutableFloatStateOf(0f) }
     var frame by remember { mutableLongStateOf(0L) }
     val interactive = mode == Mode.LAVA || mode == Mode.SPARKLE
+    val tapMemo = remember { TapMemo() }
+
+    // Automatic color that wanders through a palette, guided by the music's mood
+    var autoColor by remember { mutableStateOf(prefs.getBoolean("autoColor", false)) }
+    var autoHue by remember { mutableFloatStateOf(color.toHsv()[0]) }
+    var autoSat by remember { mutableFloatStateOf(0.85f) }
+
+    // Auto-update
+    var updateFile by remember { mutableStateOf<File?>(null) }
+    var updateBuild by remember { mutableStateOf(0) }
+    var autoPrompted by remember { mutableStateOf(0) }
+
+    BackHandler(enabled = !controlsVisible) { controlsVisible = true }
+
+    LaunchedEffect(Unit) {
+        delay(3_000)
+        while (isActive) {
+            val n = withContext(Dispatchers.IO) { runCatching { Updater.latestBuild() }.getOrNull() }
+            if (n != null && n > BuildConfig.VERSION_CODE && n != updateBuild) {
+                val f = withContext(Dispatchers.IO) { runCatching { Updater.download(context, n) }.getOrNull() }
+                if (f != null) {
+                    updateFile = f
+                    updateBuild = n
+                }
+            }
+            delay(60_000)
+        }
+    }
+    // Offer the install automatically once per new version, when the menu is open
+    LaunchedEffect(updateBuild, controlsVisible) {
+        val f = updateFile
+        if (f != null && controlsVisible && autoPrompted != updateBuild) {
+            autoPrompted = updateBuild
+            runCatching { Updater.install(context, f) }
+        }
+    }
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor) {
         prefs.edit()
+            .putBoolean("autoColor", autoColor)
             .putBoolean("musicReact", musicReact)
             .putInt("mode", mode.ordinal)
             .putInt("color", color.toArgb())
@@ -205,6 +264,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         var hueAcc = 0f
         var beatCooldown = 0f
         var prevBass = 0f
+        var autoTimer = 0f
+        var autoTargetHue = autoHue
+        var autoTargetSat = autoSat
         while (isActive) {
             withFrameNanos { now ->
                 val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
@@ -220,6 +282,21 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 val targetHue = if (reacting) 25f * sin(hueAcc) + 12f * musicBass else 0f
                 musicHue += (targetHue - musicHue) * (1f - kotlin.math.exp(-dt * 2f))
                 animT += dt * (1f + 0.8f * musicLevel)
+
+                if (autoColor) {
+                    autoTimer -= dt * (1f + 3f * musicLevel)
+                    if (autoTimer <= 0f) {
+                        val pal = if (musicLevel > 0.3f) vividPalette else calmPalette
+                        val pick = pal[Random.nextInt(pal.size)]
+                        autoTargetHue = pick[0]
+                        autoTargetSat = pick[1]
+                        autoTimer = 10f + Random.nextFloat() * 10f
+                    }
+                    val g = 1f - exp(-dt * 0.5f * (1f + 2f * musicLevel))
+                    val diff = ((autoTargetHue - autoHue + 540f) % 360f) - 180f
+                    autoHue = wrapHue(autoHue + diff * g)
+                    autoSat += (autoTargetSat - autoSat) * g
+                }
 
                 val speed = bpm / 30f
                 when (mode) {
@@ -245,16 +322,21 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             .fillMaxSize()
             .background(Color.Black)
             .pointerInput(interactive, controlsVisible) {
+                val menuZone = 72.dp.toPx()
+                val doubleDist = 120.dp.toPx()
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val p0 = down.position
+                    // the small menu button in the corner handles its own taps
+                    if (!controlsVisible && p0.x < menuZone && p0.y < menuZone) return@awaitEachGesture
                     if (!interactive || controlsVisible) {
                         if (waitForUpOrCancellation() != null) controlsVisible = !controlsVisible
                         return@awaitEachGesture
                     }
-                    // Interactive modes: tap = pop, drag = push, long press = show controls
+                    // Interactive modes: tap = pop, double tap = surprise, drag = push, long press = create
                     var result = 0 // 0 long press, 1 tap, 2 drag
-                    var last = down.position
-                    withTimeoutOrNull(550L) {
+                    var last = p0
+                    withTimeoutOrNull(450L) {
                         while (true) {
                             val ev = awaitPointerEvent()
                             val c = ev.changes.firstOrNull { it.id == down.id }
@@ -262,25 +344,33 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 result = 1
                                 break
                             }
-                            if ((c.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                            if ((c.position - p0).getDistance() > viewConfiguration.touchSlop) {
                                 result = 2
                                 last = c.position
                                 break
                             }
                         }
                     }
+                    val lava = mode == Mode.LAVA
                     when (result) {
-                        0 -> {
-                            controlsVisible = true
-                            waitForUpOrCancellation()
+                        1 -> {
+                            val now = down.uptimeMillis
+                            val isDouble = now - tapMemo.at < 350L && (p0 - tapMemo.pos).getDistance() < doubleDist
+                            if (isDouble) {
+                                tapMemo.at = 0L
+                                if (lava) lavaSim.spawnShape(p0) else sparkleSim.bigBang(p0)
+                            } else {
+                                tapMemo.at = now
+                                tapMemo.pos = p0
+                                if (lava) lavaSim.tap(p0) else sparkleSim.tap(p0)
+                            }
                         }
-                        1 -> if (mode == Mode.LAVA) lavaSim.tap(down.position) else sparkleSim.tap(down.position)
-                        else -> {
-                            var prev = down.position
+                        2 -> {
+                            var prev = p0
                             var pos = last
                             while (true) {
                                 val d: Offset = pos - prev
-                                if (mode == Mode.LAVA) lavaSim.drag(pos, d) else sparkleSim.drag(pos, d)
+                                if (lava) lavaSim.drag(pos, d) else sparkleSim.drag(pos, d)
                                 prev = pos
                                 val ev = awaitPointerEvent()
                                 val c = ev.changes.firstOrNull { it.id == down.id } ?: break
@@ -289,6 +379,26 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 pos = c.position
                             }
                         }
+                        else -> {
+                            if (lava) lavaSim.startHold(p0) else sparkleSim.startHold(p0)
+                            var prev = p0
+                            var prevT = down.uptimeMillis
+                            var vx = 0f
+                            var vy = 0f
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                c.consume()
+                                val dtMs = (c.uptimeMillis - prevT).coerceAtLeast(1L)
+                                vx = (c.position.x - prev.x) * 1000f / dtMs
+                                vy = (c.position.y - prev.y) * 1000f / dtMs
+                                prev = c.position
+                                prevT = c.uptimeMillis
+                                if (lava) lavaSim.moveHold(c.position) else sparkleSim.moveHold(c.position)
+                            }
+                            if (lava) lavaSim.endHold(vx * 0.6f, vy * 0.6f) else sparkleSim.endHold()
+                        }
                     }
                 }
             }
@@ -296,7 +406,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         Canvas(Modifier.fillMaxSize()) {
             @Suppress("UNUSED_VARIABLE") val tick = frame // redraw every frame
             val t = animT
-            val c = color.shiftHue(musicHue)
+            val base = if (autoColor) Color.hsv(autoHue, autoSat.coerceIn(0f, 1f), 1f) else color
+            val c = base.shiftHue(musicHue)
             when (mode) {
                 Mode.SOLID -> drawSolid(c)
                 Mode.BREATHE -> drawBreathe(t, c, bpm)
@@ -309,13 +420,32 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     sparkleSim.ensure(size.width, size.height, density)
                     drawSparkles(sparkleSim, c)
                 }
-                Mode.MUSIC -> drawMusic(bands, level, color)
+                Mode.MUSIC -> drawMusic(bands, level, base)
             }
             // Extra dimming below the screen's minimum brightness + sleep fade-out.
             // With music, the light breathes slightly brighter on the bass.
             val dim = ((1f - brightness) * 0.85f - 0.15f * musicBass).coerceIn(0f, 1f)
             val alpha = 1f - (1f - dim) * fade
             drawRect(Color.Black.copy(alpha = alpha.coerceIn(0f, 1f)))
+        }
+
+        if (!controlsVisible) {
+            Box(
+                Modifier
+                    .align(AbsoluteAlignment.TopLeft)
+                    .padding(14.dp)
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x26FFFFFF))
+                    .clickable { controlsVisible = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "☰",
+                    color = if (updateFile != null) Color(0xFFFFC46B) else Color.White.copy(alpha = 0.55f),
+                    fontSize = 20.sp,
+                )
+            }
         }
 
         if (!controlsVisible && sleepEndAt != 0L) {
@@ -354,6 +484,23 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     }
                 }
 
+                val uf = updateFile
+                if (uf != null) {
+                    Text(
+                        "⬇ גרסה חדשה ($updateBuild) מוכנה — הקש להתקנה",
+                        color = Color.Black,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .padding(top = 10.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFFFC46B))
+                            .clickable { runCatching { Updater.install(context, uf) } }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+
                 SectionTitle("מצב")
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
@@ -389,6 +536,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
                 if (mode != Mode.RAINBOW) {
                     SectionTitle("צבע")
+                    Row(Modifier.padding(bottom = 10.dp)) {
+                        Chip("🎲 אקראי לפי אווירה", selected = autoColor) { autoColor = !autoColor }
+                    }
                     Row(
                         Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -400,22 +550,25 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                     .clip(CircleShape)
                                     .background(c)
                                     .border(
-                                        width = if (c.toArgb() == color.toArgb()) 3.dp else 1.dp,
-                                        color = if (c.toArgb() == color.toArgb()) Color.White else Color(0x55FFFFFF),
+                                        width = if (!autoColor && c.toArgb() == color.toArgb()) 3.dp else 1.dp,
+                                        color = if (!autoColor && c.toArgb() == color.toArgb()) Color.White else Color(0x55FFFFFF),
                                         shape = CircleShape,
                                     )
-                                    .clickable { color = c }
+                                    .clickable {
+                                        color = c
+                                        autoColor = false
+                                    }
                             )
                         }
                     }
                     val hsv = color.toHsv()
-                    LabeledSlider(
+                    if (!autoColor) LabeledSlider(
                         label = "גוון",
                         value = hsv[0],
                         range = 0f..359f,
                         valueText = "",
                     ) { h -> color = Color.hsv(h, if (hsv[1] < 0.3f) 0.85f else hsv[1], 1f) }
-                    LabeledSlider(
+                    if (!autoColor) LabeledSlider(
                         label = "רוויה",
                         value = hsv[1],
                         range = 0f..1f,
@@ -454,7 +607,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    if (interactive) "הקש על המסך להסתרת הפקדים. אחר כך: נגיעה מפוצצת, גרירה דוחפת, לחיצה ארוכה מחזירה את הפקדים"
+                    if (mode == Mode.LAVA) "בלבה: נגיעה מפוצצת בועה, נגיעה כפולה יוצרת צורה מצחיקה, גרירה דוחפת, לחיצה ארוכה יוצרת בועה חדשה. לחזרה לתפריט: כפתור ☰ או 'חזור'."
+                    else if (mode == Mode.SPARKLE) "בנצנצים: נגיעה מפוצצת, נגיעה כפולה = מפץ גדול, גרירה משאירה שובל, לחיצה ארוכה = מזרקה. לחזרה לתפריט: כפתור ☰ או 'חזור'."
                     else "הקש על המסך כדי להסתיר או להציג את הפקדים",
                     color = Color(0x99FFFFFF),
                     fontSize = 12.sp,

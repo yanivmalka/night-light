@@ -6,7 +6,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
@@ -71,17 +70,44 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
             center = center,
         )
     }
-    val stroke = Stroke(width = 1.2.dp.toPx())
+    // Funny shapes (double tap): soft lava clouds that form, float and dissolve
+    for (sh in sim.shapes) {
+        val form = (sh.age / 1.2f).coerceIn(0f, 1f)
+        val fadeOut = ((sh.life - sh.age) / 1.2f).coerceIn(0f, 1f)
+        val a = form * fadeOut
+        if (a <= 0f) continue
+        val c = Color.hsv(wrapHue(hsv[0] + sh.hueShift), sat, 1f)
+        for (part in sh.parts) {
+            val center = Offset(sh.x + part[0] * sh.scale, sh.y + part[1] * sh.scale)
+            val r = part[2] * sh.scale * (0.4f + 0.6f * form) * 1.25f
+            if (r < 1f) continue
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0f to c.copy(alpha = a),
+                    0.65f to c.copy(alpha = 0.9f * a),
+                    1f to c.copy(alpha = 0f),
+                    center = center,
+                    radius = r,
+                ),
+                radius = r,
+                center = center,
+            )
+        }
+    }
+    // Droplets from popped lava: soft and out of focus, like lava bursting in water
     for (p in sim.bubbles) {
         val a = (p.life / p.maxLife).coerceIn(0f, 1f)
-        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), sat * 0.8f, 1f)
+        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), sat, 1f)
         val center = Offset(p.x, p.y)
-        drawCircle(c.copy(alpha = 0.25f * a), radius = p.r, center = center)
-        drawCircle(c.copy(alpha = 0.85f * a), radius = p.r, center = center, style = stroke)
+        val r = p.r * (1.6f + 0.6f * (1f - a))
         drawCircle(
-            Color.White.copy(alpha = 0.7f * a),
-            radius = p.r * 0.25f,
-            center = Offset(p.x - p.r * 0.35f, p.y - p.r * 0.35f),
+            brush = Brush.radialGradient(
+                colors = listOf(c.copy(alpha = 0.75f * a), c.copy(alpha = 0.3f * a), c.copy(alpha = 0f)),
+                center = center,
+                radius = r,
+            ),
+            radius = r,
+            center = center,
         )
     }
 }

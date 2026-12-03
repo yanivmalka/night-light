@@ -9,7 +9,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-/** A short-lived particle: a tiny bubble (lava) or a glitter bit (sparkles). */
+/** A short-lived particle: a soft lava droplet or a glitter bit. */
 class Particle(
     var x: Float,
     var y: Float,
@@ -21,6 +21,8 @@ class Particle(
 ) {
     var life = maxLife
     val wobble = Random.nextFloat() * 6.283f
+    /** Sparkles: chain-reaction generation (0 = does not pop other stars). */
+    var gen = 0
 }
 
 private fun rnd(a: Float, b: Float) = a + Random.nextFloat() * (b - a)
@@ -33,15 +35,90 @@ class Blob(var x: Float, var y: Float, var r: Float, val hueShift: Float, val ph
     var alive = true
     var respawnIn = 0f
     var grow = 1f
+    var spawned = false // created by the user (long press)
 }
+
+/** A lava "cloud" that briefly takes a funny shape — like shapes you spot in clouds. */
+class ShapeBlob(val parts: Array<FloatArray>, var x: Float, var y: Float, val scale: Float, val hueShift: Float) {
+    var age = 0f
+    val life = 7.5f
+    val wobble = Random.nextFloat() * 6.283f
+    var dissolved = false
+}
+
+/** Each shape is a set of circles (dx, dy, r) in unit space; y grows downwards. */
+private val SHAPES: List<Array<FloatArray>> = listOf(
+    // duck
+    arrayOf(
+        floatArrayOf(0f, 0.2f, 0.45f), floatArrayOf(-0.35f, 0.25f, 0.35f), floatArrayOf(0.3f, 0.25f, 0.35f),
+        floatArrayOf(-0.6f, 0.05f, 0.22f), floatArrayOf(-0.78f, -0.12f, 0.14f), floatArrayOf(0.38f, -0.1f, 0.2f),
+        floatArrayOf(0.48f, -0.38f, 0.28f), floatArrayOf(0.8f, -0.32f, 0.12f), floatArrayOf(0.92f, -0.3f, 0.08f),
+    ),
+    // apple
+    arrayOf(
+        floatArrayOf(-0.25f, 0.05f, 0.45f), floatArrayOf(0.25f, 0.05f, 0.45f), floatArrayOf(0f, 0.3f, 0.42f),
+        floatArrayOf(-0.15f, -0.2f, 0.3f), floatArrayOf(0.15f, -0.2f, 0.3f), floatArrayOf(0f, -0.55f, 0.06f),
+        floatArrayOf(0.03f, -0.66f, 0.05f), floatArrayOf(0.2f, -0.62f, 0.1f), floatArrayOf(0.32f, -0.66f, 0.07f),
+    ),
+    // shirt
+    arrayOf(
+        floatArrayOf(-0.25f, 0f, 0.3f), floatArrayOf(0.25f, 0f, 0.3f), floatArrayOf(-0.25f, 0.4f, 0.3f),
+        floatArrayOf(0.25f, 0.4f, 0.3f), floatArrayOf(0f, 0.2f, 0.32f), floatArrayOf(-0.3f, -0.3f, 0.24f),
+        floatArrayOf(0.3f, -0.3f, 0.24f), floatArrayOf(-0.55f, -0.35f, 0.2f), floatArrayOf(0.55f, -0.35f, 0.2f),
+        floatArrayOf(-0.8f, -0.2f, 0.17f), floatArrayOf(0.8f, -0.2f, 0.17f), floatArrayOf(-0.95f, -0.05f, 0.13f),
+        floatArrayOf(0.95f, -0.05f, 0.13f),
+    ),
+    // pants
+    arrayOf(
+        floatArrayOf(-0.3f, -0.6f, 0.2f), floatArrayOf(0f, -0.6f, 0.2f), floatArrayOf(0.3f, -0.6f, 0.2f),
+        floatArrayOf(-0.22f, -0.3f, 0.26f), floatArrayOf(0.22f, -0.3f, 0.26f),
+        floatArrayOf(-0.3f, 0f, 0.22f), floatArrayOf(-0.33f, 0.3f, 0.2f), floatArrayOf(-0.36f, 0.6f, 0.19f),
+        floatArrayOf(-0.38f, 0.88f, 0.18f), floatArrayOf(0.3f, 0f, 0.22f), floatArrayOf(0.33f, 0.3f, 0.2f),
+        floatArrayOf(0.36f, 0.6f, 0.19f), floatArrayOf(0.38f, 0.88f, 0.18f),
+    ),
+    // loaf of bread
+    arrayOf(
+        floatArrayOf(-0.6f, 0.1f, 0.3f), floatArrayOf(-0.3f, -0.05f, 0.38f), floatArrayOf(0f, -0.1f, 0.4f),
+        floatArrayOf(0.3f, -0.05f, 0.38f), floatArrayOf(0.6f, 0.1f, 0.3f), floatArrayOf(-0.45f, 0.25f, 0.25f),
+        floatArrayOf(0f, 0.25f, 0.3f), floatArrayOf(0.45f, 0.25f, 0.25f),
+    ),
+    // heart
+    arrayOf(
+        floatArrayOf(-0.3f, -0.2f, 0.35f), floatArrayOf(0.3f, -0.2f, 0.35f), floatArrayOf(0f, 0.1f, 0.35f),
+        floatArrayOf(-0.2f, 0.3f, 0.25f), floatArrayOf(0.2f, 0.3f, 0.25f), floatArrayOf(0f, 0.55f, 0.18f),
+        floatArrayOf(0f, 0.72f, 0.1f),
+    ),
+    // fish
+    arrayOf(
+        floatArrayOf(0f, 0f, 0.35f), floatArrayOf(-0.3f, 0f, 0.3f), floatArrayOf(0.3f, 0f, 0.3f),
+        floatArrayOf(0.55f, 0f, 0.18f), floatArrayOf(-0.72f, -0.25f, 0.18f), floatArrayOf(-0.72f, 0.25f, 0.18f),
+        floatArrayOf(-0.56f, 0f, 0.12f),
+    ),
+    // cat face
+    arrayOf(
+        floatArrayOf(0f, 0f, 0.5f), floatArrayOf(-0.35f, -0.45f, 0.17f), floatArrayOf(0.35f, -0.45f, 0.17f),
+        floatArrayOf(-0.42f, -0.6f, 0.09f), floatArrayOf(0.42f, -0.6f, 0.09f),
+        floatArrayOf(-0.55f, 0.15f, 0.06f), floatArrayOf(-0.7f, 0.12f, 0.05f), floatArrayOf(0.55f, 0.15f, 0.06f),
+        floatArrayOf(0.7f, 0.12f, 0.05f),
+    ),
+    // snowman
+    arrayOf(
+        floatArrayOf(0f, 0.45f, 0.42f), floatArrayOf(0f, -0.1f, 0.3f), floatArrayOf(0f, -0.52f, 0.2f),
+        floatArrayOf(-0.38f, -0.15f, 0.07f), floatArrayOf(-0.5f, -0.25f, 0.06f), floatArrayOf(0.38f, -0.15f, 0.07f),
+        floatArrayOf(0.5f, -0.25f, 0.06f),
+    ),
+)
 
 class LavaSim {
     val blobs = ArrayList<Blob>()
     val bubbles = ArrayList<Particle>()
+    val shapes = ArrayList<ShapeBlob>()
     var w = 0f
     var h = 0f
     var density = 1f
     private var t = 0f
+    private var held: Blob? = null
+    private var lastShape = -1
 
     fun ensure(width: Float, height: Float, dens: Float) {
         if (width <= 0f || height <= 0f) return
@@ -51,6 +128,8 @@ class LavaSim {
             h = height
             blobs.clear()
             bubbles.clear()
+            shapes.clear()
+            held = null
             val m = min(w, h)
             repeat(7) { i ->
                 blobs += Blob(
@@ -70,8 +149,18 @@ class LavaSim {
         t += dt * k
         val m = min(w, h)
         val damp = exp(-0.9f * dt)
-        for (b in blobs) {
+        val iterB = blobs.iterator()
+        while (iterB.hasNext()) {
+            val b = iterB.next()
+            if (b === held) {
+                b.grow = min(1.6f, b.grow + dt * 0.55f) // keeps growing while you hold
+                continue
+            }
             if (!b.alive) {
+                if (b.spawned) {
+                    iterB.remove()
+                    continue
+                }
                 b.respawnIn -= dt
                 if (b.respawnIn <= 0f) {
                     b.alive = true
@@ -103,7 +192,27 @@ class LavaSim {
             b.x += b.vx * dt
             b.y += b.vy * dt
         }
+        stepShapes(dt, m)
         stepBubbles(dt, m)
+    }
+
+    private fun stepShapes(dt: Float, m: Float) {
+        val iter = shapes.iterator()
+        while (iter.hasNext()) {
+            val s = iter.next()
+            s.age += dt
+            s.y -= m * 0.02f * dt
+            s.x += sin(s.age * 0.8f + s.wobble) * m * 0.01f * dt
+            if (!s.dissolved && s.age > s.life - 1.2f) {
+                s.dissolved = true
+                for (p in s.parts) {
+                    val cx = s.x + p[0] * s.scale
+                    val cy = s.y + p[1] * s.scale
+                    burstBubbles(cx, cy, p[2] * s.scale, (6 + p[2] * 40).toInt(), s.hueShift)
+                }
+            }
+            if (s.age >= s.life) iter.remove()
+        }
     }
 
     private fun stepBubbles(dt: Float, m: Float) {
@@ -116,8 +225,8 @@ class LavaSim {
                 iter.remove()
                 continue
             }
-            p.vy -= m * 0.12f * dt // buoyancy: bubbles float up
-            p.vx += sin(t * 4f + p.wobble) * m * 0.04f * dt
+            p.vy -= m * 0.1f * dt // buoyancy: droplets float up
+            p.vx += sin(t * 3f + p.wobble) * m * 0.04f * dt
             p.vx *= d
             p.vy *= d
             p.x += p.vx * dt
@@ -136,26 +245,42 @@ class LavaSim {
                 hit = b
             }
         }
-        if (hit != null && best < 0.9f) pop(hit) else splash(pos, 14, 0.25f)
+        if (hit != null && best < 0.9f) pop(hit) else splash(pos, 10, 0.25f)
+    }
+
+    /** Double tap: a funny lava shape appears, floats a bit and dissolves. */
+    fun spawnShape(pos: Offset) {
+        if (w <= 0f) return
+        var idx = Random.nextInt(SHAPES.size)
+        if (idx == lastShape) idx = (idx + 1) % SHAPES.size
+        lastShape = idx
+        val scale = min(w, h) * 0.24f
+        val x = pos.x.coerceIn(scale, (w - scale).coerceAtLeast(scale))
+        val y = pos.y.coerceIn(scale, (h - scale).coerceAtLeast(scale))
+        shapes += ShapeBlob(SHAPES[idx], x, y, scale, rnd(-20f, 20f))
+        if (shapes.size > 4) shapes.removeAt(0)
     }
 
     private fun pop(b: Blob) {
         b.alive = false
         b.respawnIn = rnd(3f, 6f)
+        burstBubbles(b.x, b.y, b.r * b.grow, 55, b.hueShift, b.vx, b.vy)
+    }
+
+    private fun burstBubbles(x: Float, y: Float, radius: Float, count: Int, hue: Float, vx0: Float = 0f, vy0: Float = 0f) {
         val m = min(w, h)
-        repeat(80) {
+        repeat(count) {
             val a = Random.nextFloat() * 6.283f
-            val dist = sqrt(Random.nextFloat()) * b.r * b.grow * 0.85f
-            val sp = m * rnd(0.1f, 0.9f)
-            val life = rnd(1.5f, 3.5f)
+            val dist = sqrt(Random.nextFloat()) * radius * 0.8f
+            val sp = m * rnd(0.08f, 0.7f)
             bubbles += Particle(
-                x = b.x + cos(a) * dist,
-                y = b.y + sin(a) * dist,
-                vx = cos(a) * sp + b.vx,
-                vy = sin(a) * sp + b.vy,
-                r = density * (1.5f + Random.nextFloat() * Random.nextFloat() * 13f),
-                maxLife = life,
-                hueShift = b.hueShift + rnd(-12f, 12f),
+                x = x + cos(a) * dist,
+                y = y + sin(a) * dist,
+                vx = cos(a) * sp + vx0,
+                vy = sin(a) * sp + vy0,
+                r = density * (4f + Random.nextFloat() * Random.nextFloat() * 22f),
+                maxLife = rnd(1.8f, 4f),
+                hueShift = hue + rnd(-12f, 12f),
             )
         }
         trim()
@@ -168,13 +293,13 @@ class LavaSim {
             val sp = m * power * rnd(0.2f, 1f)
             bubbles += Particle(
                 pos.x, pos.y, cos(a) * sp, sin(a) * sp,
-                r = density * rnd(1.5f, 6f), maxLife = rnd(1f, 2.2f), hueShift = rnd(-15f, 15f),
+                r = density * rnd(3f, 10f), maxLife = rnd(1.2f, 2.5f), hueShift = rnd(-15f, 15f),
             )
         }
         trim()
     }
 
-    /** Finger pushes nearby blobs and leaves a few bubbles behind. */
+    /** Finger pushes nearby blobs and leaves a few droplets behind. */
     fun drag(pos: Offset, delta: Offset) {
         for (b in blobs) {
             if (!b.alive) continue
@@ -188,13 +313,41 @@ class LavaSim {
                 b.y += delta.y * 0.4f * wgt
             }
         }
-        if (Random.nextFloat() < 0.35f) {
+        if (Random.nextFloat() < 0.3f) {
             bubbles += Particle(
                 pos.x, pos.y, delta.x * rnd(2f, 6f), delta.y * rnd(2f, 6f),
-                r = density * rnd(1.5f, 5f), maxLife = rnd(0.8f, 1.8f), hueShift = rnd(-15f, 15f),
+                r = density * rnd(3f, 9f), maxLife = rnd(0.9f, 2f), hueShift = rnd(-15f, 15f),
             )
             trim()
         }
+    }
+
+    /** Long press: a new lava bubble grows under the finger. */
+    fun startHold(pos: Offset) {
+        if (w <= 0f) return
+        // keep the lamp from getting crowded
+        val userBlobs = blobs.filter { it.spawned && it.alive }
+        if (userBlobs.size >= 6) userBlobs.first().let { pop(it) }
+        val b = Blob(pos.x, pos.y, min(w, h) * 0.2f, rnd(-25f, 25f), Random.nextFloat() * 6.283f)
+        b.grow = 0.1f
+        b.spawned = true
+        blobs += b
+        held = b
+    }
+
+    fun moveHold(pos: Offset) {
+        held?.let {
+            it.x = pos.x
+            it.y = pos.y
+        }
+    }
+
+    fun endHold(vx: Float, vy: Float) {
+        held?.let {
+            it.vx = vx.coerceIn(-w * 2f, w * 2f)
+            it.vy = vy.coerceIn(-h * 2f, h * 2f)
+        }
+        held = null
     }
 
     private fun trim() {
@@ -227,6 +380,7 @@ class SparkleSim {
     var density = 1f
     var t = 0f
         private set
+    private var holdPos: Offset? = null
 
     fun ensure(width: Float, height: Float, dens: Float) {
         w = width
@@ -240,25 +394,28 @@ class SparkleSim {
         for (s in stars) {
             if (!s.alive) {
                 s.respawnIn -= dt
-                if (s.respawnIn <= 0f) {
-                    s.alive = true
-                    s.fadeIn = 0f
-                    s.x = Random.nextFloat()
-                    s.y = Random.nextFloat()
-                }
+                if (s.respawnIn <= 0f) revive(s, Random.nextFloat(), Random.nextFloat())
                 continue
             }
             if (s.fadeIn < 1f) s.fadeIn = min(1f, s.fadeIn + dt * 0.5f)
             s.y += dt * 0.004f * s.speed * k
             if (s.y > 1f) s.y -= 1f
         }
+        holdPos?.let { fountain(it, dt) }
+
         val m = min(w, h).coerceAtLeast(1f)
+        val chainR = 16f * density
         val d = exp(-2.2f * dt)
         val iter = bits.iterator()
+        val newBursts = ArrayList<Triple<Offset, Float, Int>>()
         while (iter.hasNext()) {
             val p = iter.next()
             p.life -= dt
             if (p.life <= 0f) {
+                // some glitter settles and becomes a new twinkling star
+                if (p.gen > 0 && Random.nextFloat() < 0.12f && w > 0f) {
+                    stars.firstOrNull { !it.alive }?.let { revive(it, p.x / w, p.y / h) }
+                }
                 iter.remove()
                 continue
             }
@@ -267,10 +424,31 @@ class SparkleSim {
             p.vy *= d
             p.x += p.vx * dt
             p.y += p.vy * dt
+            // chain reaction: flying glitter pops stars it touches
+            if (p.gen in 1..2 && w > 0f) {
+                for (s in stars) {
+                    if (!s.alive) continue
+                    if (hypot(s.x * w - p.x, s.y * h - p.y) < chainR) {
+                        s.alive = false
+                        s.respawnIn = rnd(3f, 7f)
+                        newBursts += Triple(Offset(s.x * w, s.y * h), s.hueShift, p.gen + 1)
+                        p.gen = 0
+                        break
+                    }
+                }
+            }
         }
+        for ((pos, hue, gen) in newBursts) burst(pos, 9, 0.22f, hue, gen)
     }
 
-    private fun popStarsNear(pos: Offset, radius: Float) {
+    private fun revive(s: Star, x: Float, y: Float) {
+        s.alive = true
+        s.fadeIn = 0f
+        s.x = x.coerceIn(0f, 1f)
+        s.y = y.coerceIn(0f, 1f)
+    }
+
+    private fun popStarsNear(pos: Offset, radius: Float, gen: Int) {
         for (s in stars) {
             if (!s.alive) continue
             val sx = s.x * w
@@ -278,37 +456,70 @@ class SparkleSim {
             if (hypot(sx - pos.x, sy - pos.y) < radius) {
                 s.alive = false
                 s.respawnIn = rnd(3f, 7f)
-                burst(Offset(sx, sy), 8, 0.18f, s.hueShift)
+                burst(Offset(sx, sy), 9, 0.22f, s.hueShift, gen)
             }
         }
     }
 
-    private fun burst(pos: Offset, count: Int, power: Float, hue: Float) {
+    private fun burst(pos: Offset, count: Int, power: Float, hue: Float, gen: Int = 0) {
         val m = min(w, h).coerceAtLeast(1f)
         repeat(count) {
             val a = Random.nextFloat() * 6.283f
             val sp = m * power * rnd(0.3f, 1f)
             bits += Particle(
                 pos.x, pos.y, cos(a) * sp, sin(a) * sp,
-                r = density * rnd(1f, 3.2f), maxLife = rnd(0.8f, 2f), hueShift = hue + rnd(-20f, 20f),
-            )
+                r = density * rnd(1f, 3.2f), maxLife = rnd(0.9f, 2.2f), hueShift = hue + rnd(-20f, 20f),
+            ).also { it.gen = gen }
         }
-        while (bits.size > 900) bits.removeAt(0)
+        while (bits.size > 1000) bits.removeAt(0)
     }
 
     fun tap(pos: Offset) {
-        popStarsNear(pos, 90f * density)
-        burst(pos, 45, 0.7f, 0f)
+        popStarsNear(pos, 90f * density, 1)
+        burst(pos, 40, 0.7f, 0f, 1)
+    }
+
+    /** Double tap: a big glitter bang that sets off a chain reaction. */
+    fun bigBang(pos: Offset) {
+        popStarsNear(pos, 160f * density, 2)
+        burst(pos, 140, 1.3f, 0f, 1)
     }
 
     fun drag(pos: Offset, delta: Offset) {
-        popStarsNear(pos, 34f * density)
+        popStarsNear(pos, 34f * density, 1)
         if (Random.nextFloat() < 0.6f) {
             bits += Particle(
                 pos.x, pos.y, delta.x * rnd(3f, 8f) + rnd(-40f, 40f), delta.y * rnd(3f, 8f) + rnd(-40f, 40f),
                 r = density * rnd(1f, 2.8f), maxLife = rnd(0.6f, 1.4f), hueShift = rnd(-30f, 30f),
             )
         }
+    }
+
+    /** Long press: a glitter fountain under the finger. */
+    fun startHold(pos: Offset) {
+        holdPos = pos
+    }
+
+    fun moveHold(pos: Offset) {
+        if (holdPos != null) holdPos = pos
+    }
+
+    fun endHold() {
+        holdPos = null
+    }
+
+    private fun fountain(pos: Offset, dt: Float) {
+        val m = min(w, h).coerceAtLeast(1f)
+        val n = (dt * 90f).toInt().coerceAtLeast(1)
+        repeat(n) {
+            val a = -1.571f + rnd(-0.6f, 0.6f) // mostly upwards
+            val sp = m * rnd(0.4f, 1.1f)
+            bits += Particle(
+                pos.x, pos.y, cos(a) * sp, sin(a) * sp,
+                r = density * rnd(1f, 3f), maxLife = rnd(1f, 2.4f), hueShift = rnd(-40f, 40f),
+            )
+        }
+        while (bits.size > 1000) bits.removeAt(0)
     }
 
     /** Small burst at a random place — used on strong beats. */
