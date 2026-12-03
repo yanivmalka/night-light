@@ -633,7 +633,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                             } else {
                                 tapMemo.at = now
                                 tapMemo.pos = p0
-                                if (lava) lavaSim.tap(w0) else sparkleSim.tap(w0)
+                                if (lava) {
+                                    // anything that was created can be popped: creatures, clouds, shapes, bubbles
+                                    val popped = worldSim.popAt(w0, 8.dp.toPx())
+                                    if (popped != null) lavaSim.burstParts(popped) else lavaSim.tap(w0)
+                                } else sparkleSim.tap(w0)
                             }
                         }
                         2 -> if (drawMode) {

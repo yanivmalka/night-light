@@ -354,6 +354,13 @@ class LavaSim {
         if (shapes.size > 4) shapes.removeAt(0)
     }
 
+    /** Bursts something that was popped (a creature, a cloud) into bubbles. */
+    fun burstParts(parts: List<FloatArray>) {
+        val per = (240 / parts.size.coerceAtLeast(1)).coerceIn(2, 14)
+        for (p in parts) burstBubbles(p[0], p[1], p[2], per, rnd(-20f, 20f))
+        listener?.invoke(Haptic.POP)
+    }
+
     private fun pop(b: Blob) {
         b.alive = false
         b.respawnIn = rnd(3f, 6f)

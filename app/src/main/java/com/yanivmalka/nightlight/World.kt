@@ -377,6 +377,46 @@ class WorldSim {
     }
 
     /** Fruit pickers walk to a tree full of fruit and fill their baskets. */
+    /**
+     * Tap pops a passing creature (duck, giraffe, whale...) or a cloud.
+     * Returns the circles (x, y, r) it was made of, so they can burst into bubbles.
+     */
+    fun popAt(pos: Offset, slop: Float): List<FloatArray>? {
+        val si = swimmers.iterator()
+        while (si.hasNext()) {
+            val s = si.next()
+            val bobY = sin(s.x / (w * 0.08f) + s.bob) * s.scale * 0.08f
+            val parts = s.t.parts.map { pt ->
+                floatArrayOf(s.x + pt[0] * s.scale * s.dir, s.y + bobY + pt[1] * s.scale, pt[2] * s.scale)
+            }
+            if (parts.any { hypotF(it[0] - pos.x, it[1] - pos.y) < it[2] + slop }) {
+                si.remove()
+                return parts
+            }
+        }
+        val ci = clouds.iterator()
+        while (ci.hasNext()) {
+            val c = ci.next()
+            val hit = if (c.kind == 2) {
+                abs(c.y - pos.y) < c.size * 0.8f && abs(c.x - pos.x) < c.size * c.text.length * 0.5f + slop
+            } else {
+                c.puffs.any { pf -> hypotF(c.x + pf[0] * c.size - pos.x, c.y + pf[1] * c.size - pos.y) < pf[2] * c.size + slop }
+            }
+            if (hit) {
+                ci.remove()
+                return if (c.kind == 2) {
+                    List(c.text.length.coerceAtLeast(1) * 3) { i ->
+                        val n = c.text.length.coerceAtLeast(1) * 3
+                        floatArrayOf(c.x + (i - n / 2f) * c.size * 0.18f, c.y - c.size * 0.3f, c.size * 0.25f)
+                    }
+                } else c.puffs.map { pf -> floatArrayOf(c.x + pf[0] * c.size, c.y + pf[1] * c.size, pf[2] * c.size) }
+            }
+        }
+        return null
+    }
+
+    private fun hypotF(x: Float, y: Float) = kotlin.math.sqrt(x * x + y * y)
+
     /** Shaking rolls the clouds (and passing creatures) off the screen. */
     fun shake(dir: Offset, strength: Float) {
         val m = min(w, h)
