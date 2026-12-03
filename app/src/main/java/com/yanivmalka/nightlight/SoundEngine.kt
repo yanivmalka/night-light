@@ -54,7 +54,7 @@ object SoundEngine {
         thread = null
     }
 
-    // kind: 0 music box, 1 xylophone, 2 pan flute, 3 pop, 4 noise burst
+    // kind: 0 music box, 1 xylophone, 2 pan flute, 3 pop, 4 noise burst, 5 soft bloop note
     private class Voice(
         val kind: Int,
         val f0: Float,
@@ -169,20 +169,29 @@ object SoundEngine {
     private fun addSfx(voices: ArrayList<Voice>, h: Haptic) {
         val vary = 0.85f + Random.nextFloat() * 0.3f
         when (h) {
-            Haptic.POP -> voices += Voice(3, 320f * vary, 1150f * vary, 0.55f, (SR * 0.07f).toInt())
-            Haptic.SMALL -> voices += Voice(3, 900f * vary, 2100f * vary, 0.25f, (SR * 0.035f).toInt())
-            Haptic.SPLASH -> voices += Voice(3, 240f * vary, 520f * vary, 0.35f, (SR * 0.09f).toInt())
-            Haptic.CREATE -> {
-                voices += Voice(0, 1046.5f, 0f, 0.35f, (SR * 1.2f).toInt())
-                voices += Voice(0, 1318.5f, 0f, 0.3f, (SR * 1.2f).toInt(), wait = (SR * 0.12f).toInt())
-                voices += Voice(0, 1568f, 0f, 0.25f, (SR * 1.2f).toInt(), wait = (SR * 0.24f).toInt())
-            }
+            // soft, round "bloop" instead of a sharp click
+            Haptic.POP -> voices += Voice(3, 200f * vary, 620f * vary, 0.5f, (SR * 0.11f).toInt())
+            Haptic.SMALL -> voices += Voice(3, 500f * vary, 1100f * vary, 0.2f, (SR * 0.05f).toInt())
+            Haptic.SPLASH -> voices += Voice(3, 170f * vary, 380f * vary, 0.35f, (SR * 0.12f).toInt())
+            // a new bubble: a few notes climbing a random pentatonic scale
+            Haptic.CREATE -> risingBloops(voices, Random.nextInt(3, 5), 0.13f, 0.32f)
+            // a shape / creature pops: bloop bloop bloop going up
+            Haptic.BLOOPS -> risingBloops(voices, Random.nextInt(4, 6), 0.085f, 0.4f)
             Haptic.BANG -> {
                 voices += Voice(4, 0f, 0f, 0.5f, (SR * 0.35f).toInt())
                 for (i in 0 until 5) {
                     voices += Voice(3, (400f + i * 160f) * vary, (1400f + i * 200f) * vary, 0.3f, (SR * 0.05f).toInt(), wait = (SR * (0.05f + i * 0.06f)).toInt())
                 }
             }
+        }
+    }
+
+    private fun risingBloops(voices: ArrayList<Voice>, count: Int, gap: Float, amp: Float) {
+        var deg = Random.nextInt(0, 5)
+        for (i in 0 until count) {
+            val f = notes[deg.coerceIn(0, notes.size - 1)]
+            voices += Voice(5, f * 0.8f, f, amp * (1f - i * 0.08f), (SR * 0.28f).toInt(), wait = (SR * gap * i).toInt())
+            deg += Random.nextInt(1, 3)
         }
     }
 
@@ -221,6 +230,13 @@ object SoundEngine {
                     v.ph += twoPi * f / SR
                     val env = minOf(1f, t * 1500f) * exp(-p * 4f)
                     (sin(v.ph) * env).toFloat()
+                }
+                5 -> { // bloop note: glides up into the pitch, round and soft
+                    val p = (v.n.toFloat() / (SR * 0.04f)).coerceAtMost(1f)
+                    val f = v.f0 + (v.f1 - v.f0) * p
+                    v.ph += twoPi * f / SR
+                    val env = minOf(1f, t * 300f) * exp(-t * 11f)
+                    ((sin(v.ph) + 0.15 * sin(v.ph * 2.0)) * env).toFloat()
                 }
                 else -> { // soft noise burst
                     val noise = Random.nextFloat() * 2f - 1f

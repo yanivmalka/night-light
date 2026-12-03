@@ -317,7 +317,7 @@ class LavaSim {
             }
             if (hitShape) {
                 s.age = max(s.age, s.life - 1.2f)
-                listener?.invoke(Haptic.POP)
+                listener?.invoke(Haptic.BLOOPS)
                 return
             }
         }
@@ -358,7 +358,7 @@ class LavaSim {
     fun burstParts(parts: List<FloatArray>) {
         val per = (240 / parts.size.coerceAtLeast(1)).coerceIn(2, 14)
         for (p in parts) burstBubbles(p[0], p[1], p[2], per, rnd(-20f, 20f))
-        listener?.invoke(Haptic.POP)
+        listener?.invoke(Haptic.BLOOPS)
     }
 
     private fun pop(b: Blob) {

@@ -124,7 +124,14 @@ class Swimmer(
     val dir: Float,
     val speed: Float,
     val bob: Float,
-)
+) {
+    // glowing light (anglerfish lure, jellyfish): touch it to change color, grow, and finally fade
+    var glowHue = 0f
+    var glowScale = 1f
+    var glowTarget = 1f
+    var glowTaps = 0
+    var glowAlpha = 1f
+}
 
 /**
  * Something in the background city: 0 tree, 1 house, 2 building (crane), 3 stone tower (workers).
@@ -417,6 +424,26 @@ class WorldSim {
 
     private fun hypotF(x: Float, y: Float) = kotlin.math.sqrt(x * x + y * y)
 
+    /** Touching a creature's little light: it changes color and grows; the 4th touch makes it fade away. */
+    fun touchGlow(pos: Offset, slop: Float): Boolean {
+        for (s in swimmers) {
+            if (s.glowAlpha <= 0.05f) continue
+            val bobY = sin(s.x / (w * 0.08f) + s.bob) * s.scale * 0.08f
+            for (pt in s.t.parts) {
+                if (pt[3] <= 0f) continue
+                val gx = s.x + pt[0] * s.scale * s.dir
+                val gy = s.y + bobY + pt[1] * s.scale
+                if (hypotF(gx - pos.x, gy - pos.y) < pt[2] * s.scale * 3f * s.glowScale + slop) {
+                    s.glowTaps++
+                    s.glowHue += rr(60f, 120f)
+                    s.glowTarget = 1f + 0.5f * s.glowTaps
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /** Shaking rolls the clouds (and passing creatures) off the screen. */
     fun shake(dir: Offset, strength: Float) {
         val m = min(w, h)
@@ -481,6 +508,8 @@ class WorldSim {
         val iter = swimmers.iterator()
         while (iter.hasNext()) {
             val s = iter.next()
+            s.glowScale += (s.glowTarget - s.glowScale) * min(1f, dt * 4f)
+            if (s.glowTaps >= 4) s.glowAlpha = max(0f, s.glowAlpha - dt * 0.6f)
             if (s.t.kind == 2) {
                 s.y -= s.speed * 0.5f * dt
                 s.x += sin(clock * 0.5f + s.bob) * m * 0.01f * dt
@@ -802,11 +831,14 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
             val cy = s.y + bobY + pt[1] * s.scale
             val r = pt[2] * s.scale
             if (pt[3] > 0f) {
+                if (s.glowAlpha <= 0.01f) continue
+                val g = glow.shiftHue(s.glowHue)
+                val gr = r * 3f * s.glowScale
                 drawCircle(
-                    Brush.radialGradient(listOf(glow, glow.copy(alpha = 0f)), center = Offset(cx, cy), radius = r * 3f),
-                    radius = r * 3f, center = Offset(cx, cy),
+                    Brush.radialGradient(listOf(g.copy(alpha = s.glowAlpha), g.copy(alpha = 0f)), center = Offset(cx, cy), radius = gr),
+                    radius = gr, center = Offset(cx, cy),
                 )
-                drawCircle(Color.White.copy(alpha = 0.9f), radius = r * 0.6f, center = Offset(cx, cy))
+                drawCircle(Color.White.copy(alpha = 0.9f * s.glowAlpha), radius = r * 0.6f * s.glowScale, center = Offset(cx, cy))
             } else {
                 drawCircle(SIL.copy(alpha = 0.78f), radius = r, center = Offset(cx, cy))
             }
@@ -1203,12 +1235,13 @@ fun DrawScope.drawBirds(world: WorldSim) {
     val m = min(w, h)
     for (f in world.flocks) {
         val p = (f.t / f.dur).coerceIn(0f, 1f)
-        val near = 0.08f + 2.6f * p.pow(3f) // grows as they approach
-        val startX = if (f.fromLeft) w * 0.15f else w * 0.85f
-        val endX = if (f.fromLeft) w * 1.4f else -w * 0.4f
-        val cx = startX + (endX - startX) * p * p
-        val cy = h * (0.18f + 0.35f * p * p)
-        val bs = m * 0.05f * near
+        // they come a bit closer but pass well off to the side, high up — never at the viewer
+        val near = 0.15f + 0.6f * p.pow(2f)
+        val startX = if (f.fromLeft) -w * 0.1f else w * 1.1f
+        val endX = if (f.fromLeft) w * 1.3f else -w * 0.3f
+        val cx = startX + (endX - startX) * p
+        val cy = h * (0.1f + 0.08f * sin(p * 3.1416f))
+        val bs = m * 0.045f * near
         val alpha = (p / 0.1f).coerceIn(0f, 1f) * 0.85f
         for (b in f.birds) {
             val dirX = if (f.fromLeft) 1f else -1f

@@ -14,6 +14,7 @@ enum class Haptic {
     SPLASH, // tapping empty lava: soft blip
     CREATE, // something new is born: a gentle swelling hum
     BANG,   // big bang: strong burst that rolls off
+    BLOOPS, // a shape / creature pops: a little rising "bloop bloop bloop"
 }
 
 class Haptics(context: Context) {
@@ -49,6 +50,11 @@ class Haptics(context: Context) {
             Haptic.CREATE -> VibrationEffect.createWaveform(
                 longArrayOf(0, 45, 45, 45, 45, 45),
                 intArrayOf(0, amp(0.12f), amp(0.25f), amp(0.4f), amp(0.55f), amp(0.7f)),
+                -1,
+            )
+            Haptic.BLOOPS -> VibrationEffect.createWaveform(
+                longArrayOf(0, 12, 70, 12, 70, 12, 70, 12),
+                intArrayOf(0, amp(0.35f), 0, amp(0.45f), 0, amp(0.55f), 0, amp(0.65f)),
                 -1,
             )
             Haptic.BANG -> VibrationEffect.createWaveform(
