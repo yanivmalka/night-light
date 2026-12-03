@@ -46,7 +46,7 @@ class ShapeBlob(
     var y: Float,
     val scale: Float,
     val hueShift: Float,
-    val life: Float = 7.5f,
+    val life: Float = 14f,
     val formTime: Float = 1.2f,
 ) {
     var age = 0f
@@ -54,6 +54,24 @@ class ShapeBlob(
     var dissolved = false
     var vx = 0f
     var vy = 0f
+    /** Rotation (radians) and spin (radians per second): it tumbles like a rubber ball. */
+    var angle = 0f
+    var spin = 0f
+    var held = false
+    /** Light shield: seconds left (0 = none); while it's on, everything that touches it is chased away. */
+    var shield = 0f
+    var shieldMax = 1f
+    var shieldTimer = rnd(5f, 12f)
+
+    /** Radius of the whole shape (unit space). */
+    val reach: Float = parts.maxOf { sqrt(it[0] * it[0] + it[1] * it[1]) + it[2] }
+    /** Radius of gyration squared (unit space), for physical spinning. */
+    val gyr2: Float = parts.map { it[0] * it[0] + it[1] * it[1] + it[2] * it[2] * 0.5f }.average().toFloat().coerceAtLeast(0.02f)
+    val shieldR get() = reach * scale * 1.18f
+
+    /** World position of part [p] after rotation. */
+    fun partX(p: FloatArray) = x + (p[0] * cos(angle) - p[1] * sin(angle)) * scale
+    fun partY(p: FloatArray) = y + (p[0] * sin(angle) + p[1] * cos(angle)) * scale
 }
 
 /** Each shape is a set of circles (dx, dy, r) in unit space; y grows downwards. */
@@ -265,28 +283,217 @@ class LavaSim {
         while (iter.hasNext()) {
             val s = iter.next()
             s.age += dt
-            s.y -= m * 0.02f * dt
-            s.x += sin(s.age * 0.8f + s.wobble) * m * 0.01f * dt
-            s.x += s.vx * dt
-            s.y += s.vy * dt
-            val sd = exp(-1.6f * dt) // water drag
+            if (s.held) {
+                // in the hand it doesn't dissolve
+                s.age = min(s.age, max(s.formTime, s.life - 4f))
+                continue
+            }
+            // a light shield now and then, for a short random while
+            if (s.shield > 0f) {
+                s.shield = max(0f, s.shield - dt)
+            } else if (!s.dissolved) {
+                s.shieldTimer -= dt
+                if (s.shieldTimer <= 0f) {
+                    s.shieldTimer = rnd(6f, 14f)
+                    if (Random.nextFloat() < 0.45f) {
+                        s.shieldMax = rnd(2.5f, 6f)
+                        s.shield = s.shieldMax
+                        listener?.invoke(Haptic.SMALL)
+                    }
+                }
+            }
+            // rubber ball: flies, spins, and slowly loses speed (a soft wobble keeps it alive)
+            s.vx += sin(s.age * 0.8f + s.wobble) * m * 0.02f * dt
+            s.vy += cos(s.age * 0.6f + s.wobble) * m * 0.015f * dt
+            val sd = exp(-0.55f * dt)
             s.vx *= sd
             s.vy *= sd
-            if (s.x < -s.scale * 3f || s.x > w + s.scale * 3f || s.y < -s.scale * 3f || s.y > h + s.scale * 3f) {
-                iter.remove()
-                continue
+            s.spin *= exp(-0.7f * dt)
+            val sp = hypot(s.vx, s.vy)
+            val maxSp = m * 6f
+            if (sp > maxSp) {
+                s.vx *= maxSp / sp
+                s.vy *= maxSp / sp
+            }
+            s.spin = s.spin.coerceIn(-18f, 18f)
+            s.x += s.vx * dt
+            s.y += s.vy * dt
+            s.angle += s.spin * dt
+            if (wallsOff > 0f) {
+                // after a shake things roll off the screen
+                val rr = s.reach * s.scale
+                if (s.x < -rr || s.x > w + rr || s.y < -rr || s.y > h + rr) {
+                    iter.remove()
+                    continue
+                }
+            } else {
+                bounceWalls(s)
             }
             if (!s.dissolved && s.age > s.life - 1.2f) {
                 s.dissolved = true
+                s.shield = 0f
                 for (p in s.parts) {
-                    val cx = s.x + p[0] * s.scale
-                    val cy = s.y + p[1] * s.scale
+                    val cx = s.partX(p)
+                    val cy = s.partY(p)
                     val perPart = (6 + p[2] * 40).toInt().coerceAtMost((320 / s.parts.size).coerceAtLeast(2))
                     burstBubbles(cx, cy, p[2] * s.scale, perPart, s.hueShift)
                 }
             }
             if (s.age >= s.life) iter.remove()
         }
+        // shields chase away everything that touches them
+        for (s in shapes) {
+            if (s.shield <= 0f) continue
+            val sr = s.shieldR
+            for (b in blobs) {
+                if (!b.alive || b === held) continue
+                val dx = b.x - s.x
+                val dy = b.y - s.y
+                val d = hypot(dx, dy).coerceAtLeast(1f)
+                val touch = sr + b.r * b.grow * 0.45f
+                if (d < touch) {
+                    val f = (1f - d / touch) * m * 9f * dt
+                    b.vx += dx / d * f + s.vx * 0.05f
+                    b.vy += dy / d * f + s.vy * 0.05f
+                }
+            }
+            for (o in shapes) {
+                if (o === s || o.held) continue
+                val dx = o.x - s.x
+                val dy = o.y - s.y
+                val d = hypot(dx, dy).coerceAtLeast(1f)
+                val touch = sr + o.reach * o.scale * 0.8f
+                if (d < touch) {
+                    val f = (1f - d / touch) * m * 10f * dt
+                    o.vx += dx / d * f
+                    o.vy += dy / d * f
+                    o.spin += (if (Random.nextBoolean()) 1f else -1f) * 4f * dt
+                }
+            }
+            for (p in bubbles) {
+                val dx = p.x - s.x
+                val dy = p.y - s.y
+                val d = hypot(dx, dy).coerceAtLeast(1f)
+                if (d < sr) {
+                    val f = m * 6f * dt
+                    p.vx += dx / d * f
+                    p.vy += dy / d * f
+                }
+            }
+        }
+    }
+
+    /** The screen edges are the frame: shapes bounce off them like rubber balls and start to spin. */
+    private fun bounceWalls(s: ShapeBlob) {
+        val e = 0.82f // bounciness
+        val mu = 0.35f // grip on the wall, which makes it spin
+        val inertia = s.gyr2 * s.scale * s.scale
+        // walls: (normal x, normal y, wall position along the normal)
+        for (wall in 0 until 4) {
+            val nx = when (wall) { 0 -> 1f; 1 -> -1f; else -> 0f }
+            val ny = when (wall) { 2 -> 1f; 3 -> -1f; else -> 0f }
+            var pen = 0f
+            var cx = 0f
+            var cy = 0f
+            for (p in s.parts) {
+                val px = s.partX(p)
+                val py = s.partY(p)
+                val r = p[2] * s.scale
+                val d = when (wall) {
+                    0 -> r - px
+                    1 -> px + r - w
+                    2 -> r - py
+                    else -> py + r - h
+                }
+                if (d > pen) {
+                    pen = d
+                    cx = px - nx * r
+                    cy = py - ny * r
+                }
+            }
+            if (pen <= 0f) continue
+            s.x += nx * pen
+            s.y += ny * pen
+            val rx = cx - s.x
+            val ry = cy - s.y
+            // velocity of the contact point
+            val vcx = s.vx - s.spin * ry
+            val vcy = s.vy + s.spin * rx
+            val vn = vcx * nx + vcy * ny
+            if (vn >= 0f) continue
+            val rn = rx * ny - ry * nx
+            val j = -(1f + e) * vn / (1f + rn * rn / inertia)
+            s.vx += j * nx
+            s.vy += j * ny
+            s.spin += rn * j / inertia
+            // friction along the wall turns sliding into spinning
+            val tx = -ny
+            val ty = nx
+            val vt = (s.vx - s.spin * ry) * tx + (s.vy + s.spin * rx) * ty
+            val rt = rx * ty - ry * tx
+            var jt = -vt / (1f + rt * rt / inertia)
+            jt = jt.coerceIn(-mu * j, mu * j)
+            s.vx += jt * tx
+            s.vy += jt * ty
+            s.spin += rt * jt / inertia
+            if (j > min(w, h) * 0.6f) listener?.invoke(Haptic.SMALL)
+        }
+    }
+
+    /** A shape (with or without its light shield) under the finger, or null. */
+    fun shapeAt(pos: Offset): ShapeBlob? {
+        for (s in shapes.asReversed()) {
+            if (s.dissolved) continue
+            if (s.shield > 0f && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR + 8f * density) return s
+            val hit = s.parts.any { pt ->
+                hypot(s.partX(pt) - pos.x, s.partY(pt) - pos.y) < pt[2] * s.scale * 1.3f + 14f * density
+            }
+            if (hit) return s
+        }
+        return null
+    }
+
+    /** Touching the light shield: the shape runs away from the finger. */
+    fun scare(s: ShapeBlob, from: Offset) {
+        val m = min(w, h)
+        val dx = s.x - from.x
+        val dy = s.y - from.y
+        val d = hypot(dx, dy).coerceAtLeast(1f)
+        val sp = m * rnd(2.2f, 3.4f)
+        s.vx = dx / d * sp
+        s.vy = dy / d * sp
+        s.spin += rnd(-7f, 7f)
+        listener?.invoke(Haptic.SMALL)
+    }
+
+    // Grabbing a shape: it follows the finger and is thrown with the finger's speed
+    private var grabDX = 0f
+    private var grabDY = 0f
+
+    fun grab(s: ShapeBlob, pos: Offset) {
+        s.held = true
+        s.vx = 0f
+        s.vy = 0f
+        grabDX = pos.x - s.x
+        grabDY = pos.y - s.y
+        listener?.invoke(Haptic.SMALL)
+    }
+
+    fun moveGrab(s: ShapeBlob, pos: Offset) {
+        s.x = pos.x - grabDX
+        s.y = pos.y - grabDY
+        s.spin *= 0.9f
+    }
+
+    fun release(s: ShapeBlob, vx: Float, vy: Float) {
+        s.held = false
+        val m = min(w, h)
+        s.vx = vx.coerceIn(-m * 6f, m * 6f)
+        s.vy = vy.coerceIn(-m * 6f, m * 6f)
+        // thrown off-center: it spins
+        val inertia = s.gyr2 * s.scale * s.scale
+        s.spin = ((grabDX * s.vy - grabDY * s.vx) / (inertia + grabDX * grabDX + grabDY * grabDY)).coerceIn(-14f, 14f)
+        if (hypot(s.vx, s.vy) > m * 0.5f) listener?.invoke(Haptic.SPLASH)
     }
 
     private fun stepBubbles(dt: Float, m: Float) {
@@ -312,8 +519,12 @@ class LavaSim {
         // funny shapes and drawings pop too
         for (s in shapes) {
             if (s.dissolved) continue
+            if (s.shield > 0f && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR + 8f * density) {
+                scare(s, pos)
+                return
+            }
             val hitShape = s.parts.any { pt ->
-                hypot(s.x + pt[0] * s.scale - pos.x, s.y + pt[1] * s.scale - pos.y) < pt[2] * s.scale * 1.3f + 10f * density
+                hypot(s.partX(pt) - pos.x, s.partY(pt) - pos.y) < pt[2] * s.scale * 1.3f + 10f * density
             }
             if (hitShape) {
                 s.age = max(s.age, s.life - 1.2f)
@@ -349,7 +560,10 @@ class LavaSim {
         val scale = min(w, h) * 0.15f
         val x = pos.x.coerceIn(scale, (w - scale).coerceAtLeast(scale))
         val y = pos.y.coerceIn(scale, (h - scale).coerceAtLeast(scale))
-        shapes += ShapeBlob(SHAPES[idx], x, y, scale, rnd(-20f, 20f))
+        shapes += ShapeBlob(SHAPES[idx], x, y, scale, rnd(-20f, 20f)).apply {
+            vx = min(w, h) * rnd(-0.15f, 0.15f)
+            vy = -min(w, h) * rnd(0.05f, 0.15f)
+        }
         if (haptic) listener?.invoke(Haptic.CREATE)
         if (shapes.size > 4) shapes.removeAt(0)
     }
@@ -401,6 +615,9 @@ class LavaSim {
 
     /** Finger pushes nearby blobs and leaves a few droplets behind. */
     fun drag(pos: Offset, delta: Offset) {
+        for (s in shapes) {
+            if (s.shield > 0f && !s.held && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR) scare(s, pos)
+        }
         for (b in blobs) {
             if (!b.alive) continue
             val reach = b.r * b.grow * 1.3f
@@ -510,7 +727,7 @@ class LavaSim {
         val parts = Array(drawing.size) { i ->
             floatArrayOf((drawing[i].x - cx) / unit, (drawing[i].y - cy) / unit, r)
         }
-        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 9f, formTime = 0.25f)
+        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 14f, formTime = 0.25f)
         if (shapes.size > 4) shapes.removeAt(0)
         drawing.clear()
         listener?.invoke(Haptic.CREATE)
@@ -700,6 +917,9 @@ class SparkleSim {
     }
 
     fun drag(pos: Offset, delta: Offset) {
+        for (s in shapes) {
+            if (s.shield > 0f && !s.held && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR) scare(s, pos)
+        }
         if (popStarsNear(pos, 34f * density, 1) > 0) listener?.invoke(Haptic.SMALL)
         if (Random.nextFloat() < 0.6f) {
             bits += Particle(

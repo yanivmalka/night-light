@@ -131,6 +131,9 @@ class Swimmer(
     var glowTarget = 1f
     var glowTaps = 0
     var glowAlpha = 1f
+    /** Chased away by a light shield: extra speed that fades out. */
+    var fleeX = 0f
+    var fleeY = 0f
 }
 
 /**
@@ -190,6 +193,8 @@ class Cloud(var x: Float, var y: Float, val size: Float, val kind: Int, val text
     val puffs = Array(Random.nextInt(6, 10)) {
         floatArrayOf(rr(-1f, 1f), rr(-0.3f, 0.15f), rr(0.35f, 0.6f))
     }
+    /** 1 = whole puff, 0 = a light shield punched a hole through it (it slowly closes again). */
+    val holes = FloatArray(puffs.size) { 1f }
 }
 
 /** A flock of birds: starts far away (small), comes closer and flies past in front of the screen. */
@@ -286,6 +291,113 @@ class WorldSim {
     /** Logical width of the city at the current zoom. */
     val cityW get() = if (scale > 0f) w / scale else w
 
+    // Camera looking at a wide horizon: it slowly moves towards the city and sideways now and then.
+    /** Extra magnification of the camera (<1 = wider horizon, >1 = closer to the city). */
+    var camZoom = 0.85f
+        private set
+    /** Horizontal camera position, in city units, relative to the middle of the city. */
+    var camX = 0f
+        private set
+    private var camZoomTarget = 1.2f
+    private var camXTarget = 0f
+    private var camTimer = rr(10f, 20f)
+    private var camVel = 0f
+    private var flingLeft = 0f
+    private var dragging = false
+
+    /** How far the camera may move sideways: the city plus a bit of open land on each side. */
+    private val camRange get() = cityW / 2f + w * 0.25f / (scale * camZoom).coerceAtLeast(0.05f)
+
+    /** Dragging the city: it moves with the finger. [dx] in screen pixels. */
+    fun dragCity(dx: Float) {
+        dragging = true
+        camVel = 0f
+        camX = (camX - dx / (scale * camZoom)).coerceIn(-camRange, camRange)
+        camXTarget = camX
+        lastTouch = clock
+    }
+
+    /** Letting go: the city keeps sliding for a while, then slows down and stops. [vx] in pixels per second. */
+    fun flingCity(vx: Float) {
+        dragging = false
+        camVel = (-vx / (scale * camZoom)).coerceIn(-cityW * 1.2f, cityW * 1.2f)
+        flingLeft = rr(1.2f, 2.8f)
+        camTimer = rr(12f, 22f)
+    }
+
+    private fun stepCamera(dt: Float) {
+        // dreamy drift: now closer, now farther; now a little to the side
+        camTimer -= dt
+        if (camTimer <= 0f && !dragging && camVel == 0f) {
+            camTimer = rr(14f, 30f)
+            camZoomTarget = if (Random.nextFloat() < 0.35f) rr(0.75f, 0.95f) else rr(1.05f, 1.7f)
+            if (Random.nextFloat() < 0.7f) camXTarget = rr(-0.7f, 0.7f) * cityW / 2f
+        }
+        camZoom += (camZoomTarget - camZoom) * min(1f, dt * 0.07f)
+        if (dragging) return
+        if (camVel != 0f) {
+            // a slide that goes on for a moment, then slows down and stops
+            if (flingLeft > 0f) {
+                flingLeft -= dt
+                camVel *= exp(-0.25f * dt)
+            } else {
+                camVel *= exp(-1.6f * dt)
+            }
+            camX += camVel * dt
+            val r = camRange
+            if (camX < -r || camX > r) {
+                camX = camX.coerceIn(-r, r)
+                camVel = -camVel * 0.4f // a soft bounce at the end of the land
+            }
+            if (abs(camVel) < cityW * 0.004f) camVel = 0f
+            camXTarget = camX
+        } else {
+            camX += (camXTarget - camX) * min(1f, dt * 0.12f)
+        }
+        camX = camX.coerceIn(-camRange, camRange)
+    }
+
+    /**
+     * A light shield at ([x], [y]) with radius [r]: creatures run away from it
+     * and it punches holes through clouds.
+     */
+    fun repel(x: Float, y: Float, r: Float, dt: Float) {
+        val m = min(w, h)
+        for (s in swimmers) {
+            val near = s.t.parts.any { pt ->
+                val px = s.x + pt[0] * s.scale * s.dir
+                val py = s.y + pt[1] * s.scale
+                hypotF(px - x, py - y) < r + pt[2] * s.scale
+            }
+            if (near) {
+                val dx = s.x - x
+                val dy = s.y - y
+                val d = hypotF(dx, dy).coerceAtLeast(1f)
+                s.fleeX += dx / d * m * 4f * dt
+                s.fleeY += dy / d * m * 4f * dt
+            }
+        }
+        for (c in clouds) {
+            if (c.delay > 0f) continue
+            if (c.kind == 2) {
+                if (abs(c.y - y) < r + c.size * 0.5f && abs(c.x - x) < r + c.size * c.text.length * 0.4f) {
+                    val dx = c.x - x
+                    val dy = c.y - y
+                    val d = hypotF(dx, dy).coerceAtLeast(1f)
+                    c.vx += dx / d * m * 2f * dt
+                    c.vy += dy / d * m * 2f * dt
+                }
+                continue
+            }
+            for (i in c.puffs.indices) {
+                val pf = c.puffs[i]
+                if (hypotF(c.x + pf[0] * c.size - x, c.y + pf[1] * c.size - y) < r + pf[2] * c.size * 0.5f) {
+                    c.holes[i] = max(0f, c.holes[i] - dt * 6f)
+                }
+            }
+        }
+    }
+
     /** How present the dream world is (0..1): grows while you play, fades like a dream when you stop. */
     var presence = 0f
         private set
@@ -316,6 +428,9 @@ class WorldSim {
     }
 
     private fun clearWorld() {
+        camX = 0f
+        camXTarget = 0f
+        camVel = 0f
         items.clear()
         workers.clear()
         cranes.clear()
@@ -329,6 +444,7 @@ class WorldSim {
         clock += dt
         stepCreatures(dt, creatures, building)
         stepSky(dt, creatures)
+        stepCamera(dt)
 
         // the dream world: appears while you play, fades away ~1 minute after the last touch
         val alive = building && clock - lastTouch < 60f
@@ -431,6 +547,7 @@ class WorldSim {
                 continue
             }
             c.age += dt
+            for (i in c.holes.indices) if (c.holes[i] < 1f) c.holes[i] = min(1f, c.holes[i] + dt * 0.25f)
             c.x += c.speed * w * dt + c.vx * dt
             c.y += c.vy * dt
             val cd = exp(-1.5f * dt) // like drifting in water
@@ -574,6 +691,21 @@ class WorldSim {
             val s = iter.next()
             s.glowScale += (s.glowTarget - s.glowScale) * min(1f, dt * 4f)
             if (s.glowTaps >= 4) s.glowAlpha = max(0f, s.glowAlpha - dt * 0.6f)
+            if (s.fleeX != 0f || s.fleeY != 0f) {
+                s.x += s.fleeX * dt
+                s.y += s.fleeY * dt
+                val fd = exp(-1.4f * dt)
+                s.fleeX *= fd
+                s.fleeY *= fd
+                if (abs(s.fleeX) + abs(s.fleeY) < 1f) {
+                    s.fleeX = 0f
+                    s.fleeY = 0f
+                }
+                if (s.y < -s.scale * 3f || s.y > h + s.scale * 3f) {
+                    iter.remove()
+                    continue
+                }
+            }
             if (s.t.kind == 2) {
                 s.y -= s.speed * 0.5f * dt
                 s.x += sin(clock * 0.5f + s.bob) * m * 0.01f * dt
@@ -966,14 +1098,19 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
 
     // ground
     drawRect(SIL.copy(alpha = 0.92f), topLeft = Offset(0f, gy), size = Size(w, h - gy))
-    drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.35f, center = Offset(w * 0.2f, gy + w * 0.3f))
-    drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.4f, center = Offset(w * 0.85f, gy + w * 0.36f))
+    val hillShift = -world.camX * world.scale * world.camZoom * 0.35f
+    val hillSpan = w * 1.6f
+    for (k in -1..1) {
+        val ox = ((hillShift % hillSpan) + hillSpan) % hillSpan + k * hillSpan
+        drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.35f, center = Offset(ox + w * 0.2f, gy + w * 0.3f))
+        drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.4f, center = Offset(ox + w * 0.85f, gy + w * 0.36f))
+    }
 
-    // the city, zoomed out as it grows (scaled around the ground line)
-    val sc = world.scale
+    // the city, zoomed out as it grows (scaled around the ground line), seen by the drifting camera
+    val sc = world.scale * world.camZoom
     withTransform({
         scale(sc, sc, pivot = Offset(w / 2f, gy))
-        translate(-(world.cityW - w) / 2f, 0f)
+        translate(-(world.cityW - w) / 2f - world.camX, 0f)
     }) {
         drawCity(world, gy)
     }
@@ -1316,9 +1453,11 @@ fun DrawScope.drawClouds(world: WorldSim) {
             nc.drawText(c.shown, c.x, c.y, paint)
             continue
         }
-        for (pf in c.puffs) {
+        for ((i, pf) in c.puffs.withIndex()) {
+            val hole = c.holes[i]
+            if (hole <= 0.02f) continue
             val center = Offset(c.x + pf[0] * c.size * spread, c.y + pf[1] * c.size * spread)
-            val r = pf[2] * c.size * (0.6f + 0.4f * form)
+            val r = pf[2] * c.size * (0.6f + 0.4f * form) * hole
             drawCircle(
                 Brush.radialGradient(
                     0f to base.copy(alpha = 0.75f * a),

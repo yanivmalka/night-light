@@ -88,7 +88,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         if (a <= 0f) continue
         val c = Color.hsv(wrapHue(hsv[0] + sh.hueShift), sat, 1f)
         for (part in sh.parts) {
-            val center = Offset(sh.x + part[0] * sh.scale, sh.y + part[1] * sh.scale)
+            val center = Offset(sh.partX(part), sh.partY(part))
             val r = part[2] * sh.scale * (0.4f + 0.6f * form) * 1.1f
             if (r < 1f) continue
             drawCircle(
@@ -103,6 +103,33 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
                 center = center,
             )
         }
+    }
+    // Light shields: a shimmering bubble of light around a shape, for a short while
+    for (sh in sim.shapes) {
+        if (sh.shield <= 0f) continue
+        val life = sh.shield / sh.shieldMax
+        val a = (minOf(1f, (1f - life) * 6f) * minOf(1f, sh.shield / 0.8f)).coerceIn(0f, 1f)
+        if (a <= 0.01f) continue
+        val shimmer = 0.85f + 0.15f * sin(sh.age * 9f + sh.wobble)
+        val r = sh.shieldR * (0.96f + 0.04f * sin(sh.age * 5f))
+        val center = Offset(sh.x, sh.y)
+        val c = Color.hsv(wrapHue(hsv[0] + 180f + sh.hueShift), 0.35f, 1f)
+        drawCircle(
+            Brush.radialGradient(
+                0f to Color.Transparent,
+                0.72f to c.copy(alpha = 0.10f * a),
+                0.93f to c.copy(alpha = 0.45f * a * shimmer),
+                1f to c.copy(alpha = 0f),
+                center = center,
+                radius = r,
+            ),
+            radius = r,
+            center = center,
+        )
+        drawCircle(Color.White.copy(alpha = 0.55f * a * shimmer), radius = r * 0.93f, center = center, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx()))
+        // a glint that runs around the shield
+        val ga = sh.age * 2.2f + sh.wobble
+        drawCircle(Color.White.copy(alpha = 0.7f * a), radius = 3.dp.toPx(), center = Offset(sh.x + kotlin.math.cos(ga) * r * 0.93f, sh.y + sin(ga) * r * 0.93f))
     }
     // A drawing in progress: a glowing lava line under the finger
     if (sim.drawing.isNotEmpty()) {
