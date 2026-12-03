@@ -48,6 +48,8 @@ class ShapeBlob(
     val hueShift: Float,
     val life: Float = 14f,
     val formTime: Float = 1.2f,
+    /** > 0: a child's drawing, drawn as a line; points farther apart than this start a new line. */
+    val lineGap: Float = 0f,
 ) {
     var age = 0f
     val wobble = Random.nextFloat() * 6.283f
@@ -69,9 +71,27 @@ class ShapeBlob(
     val gyr2: Float = parts.map { it[0] * it[0] + it[1] * it[1] + it[2] * it[2] * 0.5f }.average().toFloat().coerceAtLeast(0.02f)
     val shieldR get() = reach * scale * 1.18f
 
+    private var cachedAngle = Float.NaN
+    private var ca = 1f
+    private var sa = 0f
+    private fun rot() {
+        if (angle != cachedAngle) {
+            cachedAngle = angle
+            ca = cos(angle)
+            sa = sin(angle)
+        }
+    }
+
     /** World position of part [p] after rotation. */
-    fun partX(p: FloatArray) = x + (p[0] * cos(angle) - p[1] * sin(angle)) * scale
-    fun partY(p: FloatArray) = y + (p[0] * sin(angle) + p[1] * cos(angle)) * scale
+    fun partX(p: FloatArray): Float {
+        rot()
+        return x + (p[0] * ca - p[1] * sa) * scale
+    }
+
+    fun partY(p: FloatArray): Float {
+        rot()
+        return y + (p[0] * sa + p[1] * ca) * scale
+    }
 }
 
 /** A five-pointed star made of circles. */
@@ -199,6 +219,7 @@ class Echo(
     val spin: Float,
     val life: Float,
     val hueShift: Float,
+    val lineGap: Float,
 ) {
     var age = 0f
     var angle = Random.nextFloat() * 0.6f - 0.3f
@@ -226,6 +247,7 @@ class LavaSim {
     private var stroking = false
     /** The child's recent drawings, and their echoes drawn in the background for a while. */
     private val drawings = ArrayList<Array<FloatArray>>()
+    private val echoGaps = ArrayList<Float>()
     val echoes = ArrayList<Echo>()
     private var echoUntil = 0f
     private var echoTimer = 0f
@@ -575,14 +597,16 @@ class LavaSim {
     private fun stepEchoes(dt: Float, m: Float) {
         if (drawings.isNotEmpty() && clock < echoUntil && echoCount < 10) {
             echoTimer -= dt
-            if (echoTimer <= 0f && echoes.size < 9) {
+            if (echoTimer <= 0f && echoes.size < 5) {
                 echoTimer = rnd(2.5f, 5f)
                 echoCount++
                 val near = Random.nextFloat() * Random.nextFloat() // mostly far away
                 val depth = 1f - near
                 val dir = if (Random.nextBoolean()) 1f else -1f
                 val size = 0.3f + 1.2f * near
-                val parts = drawings.random()
+                val pick = Random.nextInt(drawings.size)
+                val parts = drawings[pick]
+                val gap = echoGaps.getOrElse(pick) { 0.5f }
                 val reach = parts.maxOf { kotlin.math.abs(it[0]) + it[2] } * 100f * size
                 echoes += Echo(
                     parts,
@@ -595,11 +619,13 @@ class LavaSim {
                     spin = rnd(-0.12f, 0.12f),
                     life = rnd(12f, 22f),
                     hueShift = rnd(-40f, 40f),
+                    lineGap = gap,
                 )
                 echoes.sortByDescending { it.depth } // far ones are drawn first
             }
         } else if (clock >= echoUntil) {
             drawings.clear()
+            echoGaps.clear()
         }
         val it = echoes.iterator()
         while (it.hasNext()) {
@@ -910,15 +936,24 @@ class LavaSim {
         cx /= drawing.size
         cy /= drawing.size
         val unit = 100f
+        val stride0 = (drawing.size + 199) / 200
         val r = 12f * density / unit
-        val parts = Array(drawing.size) { i ->
-            floatArrayOf((drawing[i].x - cx) / unit, (drawing[i].y - cy) / unit, r)
+        val parts = Array((drawing.size + stride0 - 1) / stride0) { i ->
+            val p = drawing[i * stride0]
+            floatArrayOf((p.x - cx) / unit, (p.y - cy) / unit, r)
         }
-        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 14f, formTime = 0.25f)
+        // drawn as a smooth glowing line (a new line starts where the points jump)
+        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 14f, formTime = 0.25f,
+            lineGap = 7f * density * stride0 * 2.5f / unit)
         // remember it: the night light will draw it again in the background for a while
-        val stride = (parts.size / 120).coerceAtLeast(2)
+        val stride = (parts.size / 80).coerceAtLeast(1)
         drawings += Array((parts.size + stride - 1) / stride) { i -> parts[i * stride].copyOf().also { it[2] = r * 1.15f } }
-        if (drawings.size > 5) drawings.removeAt(0)
+        echoGaps += 7f * density * stride0 * stride * 2.5f / unit
+        if (echoGaps.size > drawings.size) echoGaps.removeAt(0)
+        if (drawings.size > 5) {
+            drawings.removeAt(0)
+            if (echoGaps.size > 4) echoGaps.removeAt(0)
+        }
         // at most 10 echoes, within about a minute
         echoUntil = clock + 60f
         echoCount = 0
@@ -958,7 +993,7 @@ class LavaSim {
     }
 
     private fun trim() {
-        while (bubbles.size > 700) bubbles.removeAt(0)
+        while (bubbles.size > 420) bubbles.removeAt(0)
     }
 }
 

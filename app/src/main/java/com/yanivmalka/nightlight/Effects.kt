@@ -5,7 +5,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
@@ -66,13 +70,11 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         val c = Color.hsv(wrapHue(hsv[0] + e.hueShift), sat * (0.6f + 0.4f * (1f - e.depth)), 1f)
         val ca = kotlin.math.cos(e.angle)
         val sa = sin(e.angle)
-        for (p in e.parts) {
-            val cx = e.x + (p[0] * ca - p[1] * sa) * e.scale
-            val cy = e.y + (p[0] * sa + p[1] * ca) * e.scale
-            val r = (p[2] * e.scale).coerceAtLeast(1.5f)
-            drawCircle(c.copy(alpha = a * 0.25f), radius = r * 2.2f, center = Offset(cx, cy))
-            drawCircle(c.copy(alpha = a), radius = r, center = Offset(cx, cy))
+        val path = linePath(e.parts, e.lineGap) { p ->
+            (e.x + (p[0] * ca - p[1] * sa) * e.scale) to (e.y + (p[0] * sa + p[1] * ca) * e.scale)
         }
+        val r = (e.parts[0][2] * e.scale).coerceAtLeast(1.5f)
+        drawPath(path, c.copy(alpha = a), style = Stroke(width = r * 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
     val blobAlpha = 1f - 0.6f * dream
     for (b in sim.blobs) {
@@ -102,6 +104,14 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         val a = form * fadeOut
         if (a <= 0f) continue
         val c = Color.hsv(wrapHue(hsv[0] + sh.hueShift), sat, 1f)
+        if (sh.lineGap > 0f) {
+            // a child's drawing: one smooth glowing line instead of hundreds of circles
+            val path = linePath(sh.parts, sh.lineGap) { sh.partX(it) to sh.partY(it) }
+            val r = sh.parts[0][2] * sh.scale * (0.4f + 0.6f * form) * 1.1f
+            drawPath(path, c.copy(alpha = 0.35f * a), style = Stroke(width = r * 2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(path, c.copy(alpha = a), style = Stroke(width = r * 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            continue
+        }
         for (part in sh.parts) {
             val center = Offset(sh.partX(part), sh.partY(part))
             val r = part[2] * sh.scale * (0.4f + 0.6f * form) * 1.1f
@@ -141,7 +151,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
             radius = r,
             center = center,
         )
-        drawCircle(Color.White.copy(alpha = 0.55f * a * shimmer), radius = r * 0.93f, center = center, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5.dp.toPx()))
+        drawCircle(Color.White.copy(alpha = 0.55f * a * shimmer), radius = r * 0.93f, center = center, style = Stroke(width = 1.5.dp.toPx()))
         // a glint that runs around the shield
         val ga = sh.age * 2.2f + sh.wobble
         drawCircle(Color.White.copy(alpha = 0.7f * a), radius = 3.dp.toPx(), center = Offset(sh.x + kotlin.math.cos(ga) * r * 0.93f, sh.y + sin(ga) * r * 0.93f))
@@ -182,6 +192,24 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         drawWind(world)
         drawBirds(world)
     }
+}
+
+/** A line through the points; where two points are farther apart than [gap] (unit space) a new line starts. */
+private inline fun linePath(parts: Array<FloatArray>, gap: Float, pos: (FloatArray) -> Pair<Float, Float>): Path {
+    val path = Path()
+    var prev: FloatArray? = null
+    for (p in parts) {
+        val (x, y) = pos(p)
+        val pr = prev
+        if (pr == null || kotlin.math.hypot(p[0] - pr[0], p[1] - pr[1]) > gap) {
+            path.moveTo(x, y)
+            path.lineTo(x + 0.01f, y) // a single dot still shows
+        } else {
+            path.lineTo(x, y)
+        }
+        prev = p
+    }
+    return path
 }
 
 fun DrawScope.drawSparkles(sim: SparkleSim, base: Color) {

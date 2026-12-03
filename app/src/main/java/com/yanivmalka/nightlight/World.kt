@@ -1140,7 +1140,7 @@ class WorldSim {
     /** Forget a tree, plant or house far away from the camera, to keep the world light. */
     private fun forgetFarItem(): Boolean {
         val busy = cranes.map { it.target } + listOfNotNull(tower?.item) + workers.mapNotNull { it.tree }
-        val far = items.filter { it.kind in listOf(0, 1, 4) && it !in busy }
+        val far = items.filter { it !in busy }
             .maxByOrNull { abs(it.x - camX) } ?: return false
         if (abs(far.x - camX) < w * 1.5f) return false
         items.remove(far)
@@ -1148,7 +1148,7 @@ class WorldSim {
     }
 
     private fun addSomething() {
-        if (items.size >= 60 && !forgetFarItem()) return
+        if (items.size >= 36 && !forgetFarItem()) return
         val r = Random.nextFloat()
         when {
             cranes.size < 3 && r < 0.4f -> {
@@ -1353,7 +1353,7 @@ private fun DrawScope.landLayer(world: WorldSim, parallax: Float, minH: Float, m
     val path = Path().apply {
         moveTo(0f, gy + 2f)
         var sx = 0f
-        val step = 6.dp.toPx()
+        val step = 12.dp.toPx()
         while (sx <= w + step) {
             val u = (sx - w / 2f) / zoom + world.camX * parallax
             val y = gy - (minH + (maxH - minH) * ridge(u / w, seed)) * zoom
@@ -1369,7 +1369,11 @@ private fun DrawScope.landLayer(world: WorldSim, parallax: Float, minH: Float, m
 private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
     val w = world.w
     val h = world.h
+    // only what the camera can see is drawn
+    val cullL = world.viewL - w * 0.3f
+    val cullR = world.viewR + w * 0.3f
     for (it in world.items) {
+        if (it.x + it.width < cullL || it.x > cullR) continue
         when (it.kind) {
             4 -> { // bush with little flowers
                 val g = it.grow
@@ -1498,6 +1502,7 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
     }
 
     for (c in world.cranes) {
+        if ((c.x < cullL - w * 0.3f || c.x > cullR + w * 0.3f) && (c.truck?.let { it.x < cullL - w * 0.3f || it.x > cullR + w * 0.3f } != false)) continue
         val target = c.target
         // delivery truck
         c.truck?.let { t ->
@@ -1591,6 +1596,7 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
     val wh = h * 0.045f
     val lw = max(2f, wh * 0.09f)
     for (k in world.workers) {
+        if (k.x < cullL || k.x > cullR) continue
         val feet = gy - k.lift
         val hip = feet - wh * 0.45f
         val neck = feet - wh * 0.8f
