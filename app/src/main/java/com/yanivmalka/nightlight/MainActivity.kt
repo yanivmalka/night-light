@@ -345,11 +345,17 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var sfxVol by remember { mutableFloatStateOf(prefs.getFloat("sfxVol", 0.5f)) }
     var childName by remember { mutableStateOf(prefs.getString("childName", "") ?: "") }
     var goodWords by remember { mutableStateOf(prefs.getBoolean("goodWords", true)) }
+    var skyWords by remember {
+        mutableStateOf(
+            prefs.getString("skyWords", null)?.split('\n')?.filter { it.isNotBlank() } ?: DEFAULT_SKY_WORDS
+        )
+    }
     var windDown by remember { mutableStateOf(prefs.getBoolean("windDown", true)) }
     var sleepStartAt by remember { mutableLongStateOf(0L) }
     var wind by remember { mutableFloatStateOf(0f) } // 0..1 how far into falling asleep
-    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil, goodWords) {
+    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil, goodWords, skyWords) {
         prefs.edit()
+            .putString("skyWords", skyWords.joinToString("\n"))
             .putBoolean("goodWords", goodWords)
             .putBoolean("musicOn", musicOn).putFloat("musicVol", musicVol).putInt("instrument", instrument)
             .putBoolean("sfxOn", sfxOn).putFloat("sfxVol", sfxVol).putString("childName", childName)
@@ -363,6 +369,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     SoundEngine.sfxVol = sfxVol
     worldSim.childName = childName
     worldSim.goodWords = goodWords
+    worldSim.kindWords = skyWords
 
     // Save settings
     LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawControl, autoCreatures, worldOn, shakeOn) {
@@ -503,6 +510,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 // light shields chase creatures away and punch holes in clouds
                 if (mode == Mode.LAVA) {
                     for (sh in lavaSim.shapes) if (sh.shield > 0f) worldSim.repel(sh.x, sh.y, sh.shieldR, dt)
+                    for (sw in worldSim.swimmers) if (sw.shield > 0f) lavaSim.repelAt(sw.x, sw.y, sw.shieldR, dt)
+                    // now and then the wind blows
+                    lavaSim.wind(worldSim.windForce, dt)
                 }
                 frame = now
             }
@@ -643,20 +653,28 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         1 -> {
                             val now = down.uptimeMillis
                             val isDouble = now - tapMemo.at < 350L && (p0 - tapMemo.pos).getDistance() < doubleDist
-                            if (isDouble) {
+                            // creatures first: a bulb lights up strongly; a dark creature lights up / goes dark;
+                            // quick taps one after another pop it
+                            val creatureTap = if (lava) {
+                                if (worldSim.touchGlow(w0, 10.dp.toPx())) 3 else worldSim.tapCreature(w0, 8.dp.toPx())
+                            } else 0
+                            if (creatureTap != 0) {
+                                tapMemo.at = 0L
+                                when (creatureTap) {
+                                    2 -> lavaSim.burstParts(worldSim.lastPopped)
+                                    3 -> feedback(Haptic.CREATE)
+                                    else -> feedback(Haptic.SMALL)
+                                }
+                            } else if (isDouble) {
                                 tapMemo.at = 0L
                                 if (lava) lavaSim.spawnShape(w0) else sparkleSim.bigBang(w0)
                             } else {
                                 tapMemo.at = now
                                 tapMemo.pos = p0
                                 if (lava) {
-                                    // anything that was created can be popped: creatures, clouds, shapes, bubbles
-                                    if (worldSim.touchGlow(w0, 10.dp.toPx())) {
-                                        feedback(Haptic.CREATE)
-                                    } else {
-                                        val popped = worldSim.popAt(w0, 8.dp.toPx())
-                                        if (popped != null) lavaSim.burstParts(popped) else lavaSim.tap(w0)
-                                    }
+                                    // clouds, shapes and bubbles pop; on empty lava a little bubble appears
+                                    val popped = worldSim.popAt(w0, 8.dp.toPx())
+                                    if (popped != null) lavaSim.burstParts(popped) else lavaSim.tap(w0)
                                 } else sparkleSim.tap(w0)
                             }
                         }
@@ -706,14 +724,32 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                             }
                             if (lava) lavaSim.endDraw()
                         } else {
+                            // press: a big bubble grows; keep pressing (still) and it turns into a special shape
                             if (lava) lavaSim.startHold(w0) else sparkleSim.startHold(w0)
                             var prev = w0
                             var prevT = down.uptimeMillis
                             var vx = 0f
                             var vy = 0f
+                            var moved = false
+                            var shaped = false
                             while (true) {
-                                val ev = awaitPointerEvent()
+                                val left = 1200L - (android.os.SystemClock.uptimeMillis() - down.uptimeMillis)
+                                val ev = if (lava && !shaped && !moved && left > 0) {
+                                    withTimeoutOrNull(left) { awaitPointerEvent() }
+                                } else awaitPointerEvent()
+                                if (ev == null) {
+                                    shaped = true
+                                    lavaSim.holdToShape(prev)
+                                    feedback(Haptic.CREATE)
+                                    continue
+                                }
+                                if (shaped) {
+                                    ev.changes.forEach { it.consume() }
+                                    if (ev.changes.none { it.pressed }) break
+                                    continue
+                                }
                                 val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if ((c.position - p0).getDistance() > viewConfiguration.touchSlop * 2f) moved = true
                                 if (!c.pressed) break
                                 c.consume()
                                 val cp = toWorld(c.position)
@@ -725,7 +761,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 tapMemo.lastTouch = c.uptimeMillis
                                 if (lava) lavaSim.moveHold(cp) else sparkleSim.moveHold(cp)
                             }
-                            if (lava) lavaSim.endHold(vx * 0.6f, vy * 0.6f) else sparkleSim.endHold()
+                            if (!shaped) {
+                                if (lava) lavaSim.endHold(vx * 0.6f, vy * 0.6f) else sparkleSim.endHold()
+                            }
                         }
                     }
                 }
@@ -950,7 +988,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         Chip("🏗 עולם חלומי", selected = worldOn) { worldOn = !worldOn }
                     }
                     Text(
-                        "צורות וחיות עוברות מעצמן, ונבנית עיר בחלום על אופק רחב — המבט מתקרב לאט ונע הצידה מדי פעם. גרירה בעיר מזיזה אותה לרגע. צורות מאירות אפשר לתפוס ולזרוק: הן קופצות מקצות המסך כמו כדור גומי ומסתובבות. לפעמים מקבלות מגן אור — מי שנוגע בו בורח, והוא מחורר עננים.",
+                        "נגיעה קטנה — בועה קטנה. לחיצה — בועה גדולה. לחיצה ארוכה — צורה מיוחדת (כוכב, נר, מפתח, לב). חיה כהה נדלקת בנגיעה ונכבית בנגיעה נוספת; כמה נגיעות מהירות מפצפצות אותה. נגיעה בנורה של חיה מאירה אותה ופורשת מגן אור. צורות וחיות אפשר לזרוק — הן קופצות מקצות המסך. העיר על אופק אינסופי: גרירה מזיזה אותה, וכשהמבט עוצר צומחים צמחים ומגיעות משאיות לבנות.",
                         color = Color(0x99FFFFFF),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(top = 6.dp),
@@ -1056,24 +1094,19 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 }
 
                 if (mode == Mode.LAVA) {
-                    SectionTitle("שם בעננים")
-                    OutlinedTextField(
-                        value = childName,
-                        onValueChange = { childName = it.take(40) },
-                        singleLine = true,
-                        placeholder = { Text("שם הילד/ה (כמה שמות — עם פסיק)", color = Color(0x88FFFFFF)) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFFFFC46B),
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(Modifier.padding(top = 8.dp)) {
+                    SectionTitle("שמות בעננים")
+                    TagEditor(
+                        tags = childName.split(',', '،', '\n').map { it.trim() }.filter { it.isNotEmpty() },
+                        addLabel = "+ שם",
+                    ) { childName = it.joinToString(", ") }
+                    Row(Modifier.padding(top = 10.dp)) {
                         Chip("💬 מילים טובות בשמיים", selected = goodWords) { goodWords = !goodWords }
                     }
+                    if (goodWords) {
+                        TagEditor(tags = skyWords, addLabel = "+ מילים") { skyWords = it }
+                    }
                     Text(
-                        "השמות נכתבים בעננים אות אחרי אות ומילה אחרי מילה. מילים טובות: לילה טוב, חלומות מתוקים...",
+                        "השמות והמילים נכתבים בעננים אות אחרי אות. נגיעה בתגית — עריכה, ✕ — מחיקה.",
                         color = Color(0x99FFFFFF),
                         fontSize = 12.sp,
                         modifier = Modifier.padding(top = 6.dp),
@@ -1181,6 +1214,101 @@ private fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
             fontSize = 15.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
         )
+    }
+}
+
+/** Texts shown as tags: tap a tag to edit it, ✕ deletes it, "+" adds a new one. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun TagEditor(tags: List<String>, addLabel: String, onChange: (List<String>) -> Unit) {
+    var editing by remember { mutableStateOf(-1) } // index being edited, tags.size = a new one
+    var text by remember { mutableStateOf("") }
+    fun commit() {
+        val t = text.trim().take(30)
+        val out = tags.toMutableList()
+        if (editing in out.indices) {
+            if (t.isEmpty()) out.removeAt(editing) else out[editing] = t
+        } else if (t.isNotEmpty()) out += t
+        editing = -1
+        text = ""
+        onChange(out)
+    }
+    androidx.compose.foundation.layout.FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+    ) {
+        tags.forEachIndexed { i, tag ->
+            if (i == editing) return@forEachIndexed
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0x33FFC46B))
+                    .border(1.dp, Color(0x66FFC46B), RoundedCornerShape(50))
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    tag,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    modifier = Modifier.clickable {
+                        if (editing >= 0) commit()
+                        editing = i
+                        text = tag
+                    },
+                )
+                Box(
+                    Modifier
+                        .padding(start = 6.dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            editing = -1
+                            onChange(tags.filterIndexed { j, _ -> j != i })
+                        },
+                    contentAlignment = Alignment.Center,
+                ) { Text("✕", color = Color(0xCCFFFFFF), fontSize = 13.sp) }
+            }
+        }
+        if (editing < 0) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0x22FFFFFF))
+                    .clickable {
+                        editing = tags.size
+                        text = ""
+                    }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) { Text(addLabel, color = Color.White, fontSize = 15.sp) }
+        }
+    }
+    if (editing >= 0) {
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it.replace("\n", "").take(30) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    focusedBorderColor = Color(0xFFFFC46B),
+                ),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { commit() }),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                Modifier
+                    .padding(start = 8.dp)
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFFC46B))
+                    .clickable { commit() },
+                contentAlignment = Alignment.Center,
+            ) { Text("✓", color = Color.Black, fontSize = 18.sp) }
+        }
     }
 }
 

@@ -178,7 +178,10 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
             center = center,
         )
     }
-    if (world != null) drawBirds(world)
+    if (world != null) {
+        drawWind(world)
+        drawBirds(world)
+    }
 }
 
 fun DrawScope.drawSparkles(sim: SparkleSim, base: Color) {

@@ -11,8 +11,10 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.max
@@ -27,7 +29,12 @@ private fun rr(a: Float, b: Float) = a + Random.nextFloat() * (b - a)
  * kind: 0 = sea creature swimming across, 1 = land animal walking on the ground, 2 = jellyfish drifting up.
  * foot = how far below the center the feet reach (unit space), for land animals.
  */
-class CreatureTemplate(val parts: Array<FloatArray>, val kind: Int, val scaleMul: Float, val foot: Float = 0f)
+class CreatureTemplate(val parts: Array<FloatArray>, val kind: Int, val scaleMul: Float, val foot: Float = 0f) {
+    /** Radius of the whole creature (unit space). */
+    val reach: Float = parts.maxOf { kotlin.math.sqrt(it[0] * it[0] + it[1] * it[1]) + it[2] }
+    /** Does it carry a little light (anglerfish lure, jellyfish)? */
+    val hasBulb: Boolean = parts.any { it[3] > 0f }
+}
 
 private fun p(x: Float, y: Float, r: Float, glow: Float = 0f) = floatArrayOf(x, y, r, glow)
 
@@ -136,6 +143,16 @@ class Swimmer(
     var fleeY = 0f
     /** Held by a finger. */
     var held = false
+    /** A dark creature lights up when touched, and goes dark again with the next touch. */
+    var litOn = false
+    var lit = 0f
+    var tapCount = 0
+    var lastTap = -10f
+    /** Its little bulb was touched: a strong light shines on it (seconds left), with a light shield. */
+    var light = 0f
+    var lightMax = 1f
+    var shield = 0f
+    val shieldR get() = t.reach * scale * 1.15f
 }
 
 /**
@@ -178,6 +195,8 @@ class Worker(var x: Float, var dir: Float, val speed: Float, var minX: Float, va
     var tree: WorldItem? = null
     var basket = 0
     var pickTimer = 0f
+    /** Unloading a delivery truck for this crane (job 6). */
+    var crane: Crane? = null
 }
 
 /** A drifting cloud. kind: 0 puff, 1 happy face, 2 the child's name. */
@@ -217,6 +236,8 @@ class TowerJob(val item: WorldItem, var pileX: Float) {
     var climbT = 0f
 }
 
+val DEFAULT_SKY_WORDS = listOf("לילה טוב", "חלומות מתוקים", "אוהבים אותך", "שינה מתוקה", "מחר יום חדש", "לילה רגוע")
+
 class WorldSim {
     var w = 0f
     var h = 0f
@@ -237,13 +258,14 @@ class WorldSim {
     var childName = ""
     /** Also write kind words in the sky ("לילה טוב", "חלומות מתוקים"...). */
     var goodWords = false
-    private val kindWords = listOf("לילה טוב", "חלומות מתוקים", "אוהבים אותך", "שינה מתוקה", "מחר יום חדש", "לילה רגוע")
+    /** Kind words written in the sky (editable as tags in the menu). */
+    var kindWords: List<String> = DEFAULT_SKY_WORDS
 
     /** The words for the next sky message: the names, sometimes with a kind word. */
     private fun nameWords(): List<String> {
         val names = childName.split(',', '،', '\n').map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
-        if (goodWords && (names.isEmpty() || Random.nextFloat() < 0.6f)) out += kindWords.random().split(' ')
+        if (goodWords && kindWords.isNotEmpty() && (names.isEmpty() || Random.nextFloat() < 0.6f)) out += kindWords.random().split(' ').filter { it.isNotBlank() }
         out += names.flatMap { it.split(' ').filter { p -> p.isNotBlank() } }
         return out.take(6)
     }
@@ -293,11 +315,11 @@ class WorldSim {
     /** Logical width of the city at the current zoom. */
     val cityW get() = if (scale > 0f) w / scale else w
 
-    // Camera looking at a wide horizon: it slowly moves towards the city and sideways now and then.
+    // Camera looking at a wide, endless horizon: it slowly moves towards the city and sideways now and then.
     /** Extra magnification of the camera (<1 = wider horizon, >1 = closer to the city). */
-    var camZoom = 0.85f
+    var camZoom = 0.9f
         private set
-    /** Horizontal camera position, in city units, relative to the middle of the city. */
+    /** The world x at the middle of the screen. The land goes on forever in both directions. */
     var camX = 0f
         private set
     private var camZoomTarget = 1.2f
@@ -306,66 +328,75 @@ class WorldSim {
     private var camVel = 0f
     private var flingLeft = 0f
     private var dragging = false
+    /** Seconds the camera has been standing still (then the land comes alive and the city grows). */
+    var still = 0f
+        private set
 
-    /** How far the camera may move sideways: the city plus a bit of open land on each side. */
-    private val camRange get() = cityW / 2f + w * 0.25f / (scale * camZoom).coerceAtLeast(0.05f)
+    val viewW get() = w / camZoom
+    val viewL get() = camX - viewW / 2f
+    val viewR get() = camX + viewW / 2f
 
     /** Dragging the city: it moves with the finger. [dx] in screen pixels. */
     fun dragCity(dx: Float) {
         dragging = true
         camVel = 0f
-        camX = (camX - dx / (scale * camZoom)).coerceIn(-camRange, camRange)
+        camX -= dx / camZoom
         camXTarget = camX
+        still = 0f
         lastTouch = clock
     }
 
     /** Letting go: the city keeps sliding for a while, then slows down and stops. [vx] in pixels per second. */
     fun flingCity(vx: Float) {
         dragging = false
-        camVel = (-vx / (scale * camZoom)).coerceIn(-cityW * 1.2f, cityW * 1.2f)
+        camVel = (-vx / camZoom).coerceIn(-w * 3f, w * 3f)
         flingLeft = rr(1.2f, 2.8f)
         camTimer = rr(12f, 22f)
     }
 
     private fun stepCamera(dt: Float) {
-        // dreamy drift: now closer, now farther; now a little to the side
+        // dreamy drift: now closer, now farther; now to new land, now back to the city
         camTimer -= dt
         if (camTimer <= 0f && !dragging && camVel == 0f) {
-            camTimer = rr(14f, 30f)
-            camZoomTarget = if (Random.nextFloat() < 0.35f) rr(0.75f, 0.95f) else rr(1.05f, 1.7f)
-            if (Random.nextFloat() < 0.7f) camXTarget = rr(-0.7f, 0.7f) * cityW / 2f
+            camTimer = rr(16f, 32f)
+            camZoomTarget = if (Random.nextFloat() < 0.35f) rr(0.75f, 0.95f) else rr(1.05f, 1.6f)
+            val r = Random.nextFloat()
+            camXTarget = when {
+                r < 0.35f -> camX + (if (Random.nextBoolean()) 1f else -1f) * w * rr(0.5f, 1.4f) // new land
+                r < 0.75f && items.isNotEmpty() -> items.random().x
+                else -> camX + w * rr(-0.3f, 0.3f)
+            }
         }
         camZoom += (camZoomTarget - camZoom) * min(1f, dt * 0.07f)
-        if (dragging) return
-        if (camVel != 0f) {
-            // a slide that goes on for a moment, then slows down and stops
-            if (flingLeft > 0f) {
-                flingLeft -= dt
-                camVel *= exp(-0.25f * dt)
+        val before = camX
+        if (!dragging) {
+            if (camVel != 0f) {
+                // a slide that goes on for a moment, then slows down and stops
+                if (flingLeft > 0f) {
+                    flingLeft -= dt
+                    camVel *= exp(-0.25f * dt)
+                } else {
+                    camVel *= exp(-1.6f * dt)
+                }
+                camX += camVel * dt
+                if (abs(camVel) < w * 0.004f) camVel = 0f
+                camXTarget = camX
             } else {
-                camVel *= exp(-1.6f * dt)
+                camX += (camXTarget - camX) * min(1f, dt * 0.12f)
             }
-            camX += camVel * dt
-            val r = camRange
-            if (camX < -r || camX > r) {
-                camX = camX.coerceIn(-r, r)
-                camVel = -camVel * 0.4f // a soft bounce at the end of the land
-            }
-            if (abs(camVel) < cityW * 0.004f) camVel = 0f
-            camXTarget = camX
-        } else {
-            camX += (camXTarget - camX) * min(1f, dt * 0.12f)
         }
-        camX = camX.coerceIn(-camRange, camRange)
+        val moving = dragging || abs(camX - before) > w * 0.01f * dt
+        still = if (moving) 0f else still + dt
     }
 
     /**
      * A light shield at ([x], [y]) with radius [r]: creatures run away from it
      * and it punches holes through clouds.
      */
-    fun repel(x: Float, y: Float, r: Float, dt: Float) {
+    fun repel(x: Float, y: Float, r: Float, dt: Float, self: Swimmer? = null) {
         val m = min(w, h)
         for (s in swimmers) {
+            if (s === self || s.held) continue
             val near = s.t.parts.any { pt ->
                 val px = s.x + pt[0] * s.scale * s.dir
                 val py = s.y + pt[1] * s.scale
@@ -417,6 +448,9 @@ class WorldSim {
         if (width != w || height != h) {
             w = width
             h = height
+            camX = w / 2f
+            camXTarget = camX
+            camVel = 0f
             swimmers.clear()
             clearWorld()
         }
@@ -430,9 +464,6 @@ class WorldSim {
     }
 
     private fun clearWorld() {
-        camX = 0f
-        camXTarget = 0f
-        camVel = 0f
         items.clear()
         workers.clear()
         cranes.clear()
@@ -445,6 +476,8 @@ class WorldSim {
         if (w <= 0f) return
         clock += dt
         stepCreatures(dt, creatures, building)
+        stepCreatureShields(dt)
+        stepWind(dt)
         stepSky(dt, creatures)
         stepCamera(dt)
 
@@ -454,21 +487,16 @@ class WorldSim {
         if (presence <= 0f && !alive && items.isNotEmpty()) clearWorld()
         if (presence <= 0f) return
 
-        // zoom out smoothly, keeping the city centered
-        if (scale != targetScale) {
-            val oldW = cityW
-            val ns = scale + (targetScale - scale) * min(1f, dt * 0.6f)
-            scale = if (abs(ns - targetScale) < 0.001f) targetScale else ns
-            shiftAll((cityW - oldW) / 2f)
-        }
-
         if (alive && presence > 0.3f) {
             buildTimer -= dt
+            // when the camera stops on empty land, things start growing and building right away
+            if (still > 1.2f && items.count { it.x + it.width > viewL && it.x < viewR } < 9) buildTimer = min(buildTimer, rr(1.2f, 2.5f))
             if (buildTimer <= 0f) {
-                buildTimer = rr(7f, 14f)
+                buildTimer = rr(6f, 12f)
                 addSomething()
             }
         }
+        val fast = if (still > 1.2f) 3f else 1f
         for (it in items) {
             if (it.kind == 0 && it.grow >= 1f && it.fruits < 6) {
                 it.fruitTimer -= dt
@@ -478,8 +506,9 @@ class WorldSim {
                 }
             }
             when (it.kind) {
-                0 -> it.grow = min(1f, it.grow + dt / 10f)
+                0 -> it.grow = min(1f, it.grow + dt * fast / 10f)
                 1 -> it.grow = min(1f, it.grow + dt / 5f)
+                4 -> it.grow = min(1f, it.grow + dt * fast / 3f)
                 else -> it.grow = 1f
             }
         }
@@ -570,7 +599,11 @@ class WorldSim {
      * Tap pops a passing creature (duck, giraffe, whale...) or a cloud.
      * Returns the circles (x, y, r) it was made of, so they can burst into bubbles.
      */
-    fun popAt(pos: Offset, slop: Float): List<FloatArray>? {
+    /**
+     * Touching a dark creature: it lights up; touching again turns it off;
+     * quick taps one after another (3) pop it. Returns 0 = missed, 1 = lit/unlit, 2 = popped (see [lastPopped]).
+     */
+    fun tapCreature(pos: Offset, slop: Float): Int {
         val si = swimmers.iterator()
         while (si.hasNext()) {
             val s = si.next()
@@ -579,10 +612,25 @@ class WorldSim {
                 floatArrayOf(s.x + pt[0] * s.scale * s.dir, s.y + bobY + pt[1] * s.scale, pt[2] * s.scale)
             }
             if (parts.any { hypotF(it[0] - pos.x, it[1] - pos.y) < it[2] + slop }) {
-                si.remove()
-                return parts
+                s.tapCount = if (clock - s.lastTap < 0.45f) s.tapCount + 1 else 1
+                s.lastTap = clock
+                if (s.tapCount >= 3) {
+                    si.remove()
+                    lastPopped = parts
+                    return 2
+                }
+                s.litOn = !s.litOn
+                return 1
             }
         }
+        return 0
+    }
+
+    /** The circles of the creature that was just popped, to burst into bubbles. */
+    var lastPopped: List<FloatArray> = emptyList()
+        private set
+
+    fun popAt(pos: Offset, slop: Float): List<FloatArray>? {
         val ci = clouds.iterator()
         while (ci.hasNext()) {
             val c = ci.next()
@@ -616,9 +664,12 @@ class WorldSim {
                 val gx = s.x + pt[0] * s.scale * s.dir
                 val gy = s.y + bobY + pt[1] * s.scale
                 if (hypotF(gx - pos.x, gy - pos.y) < pt[2] * s.scale * 3f * s.glowScale + slop) {
-                    s.glowTaps++
-                    s.glowHue += rr(60f, 120f)
-                    s.glowTarget = 1f + 0.5f * s.glowTaps
+                    // the bulb shines strongly on the creature, and a light shield grows around it
+                    s.glowHue += rr(40f, 90f)
+                    s.lightMax = rr(5f, 9f)
+                    s.light = s.lightMax
+                    s.shield = s.lightMax
+                    s.glowTarget = 1.6f
                     return true
                 }
             }
@@ -673,9 +724,9 @@ class WorldSim {
         if (workers.count { it.picker } >= 3) return
         val tree = items.filter { it.kind == 0 && it.fruits >= 2 && !it.pickerComing }.randomOrNull() ?: return
         tree.pickerComing = true
-        val fromLeft = tree.x + tree.width / 2f < cityW / 2f // come from the nearest side
+        val fromLeft = tree.x + tree.width / 2f < camX // come from the nearest side
         val k = Worker(
-            if (fromLeft) -cityW * 0.05f else cityW * 1.05f,
+            if (fromLeft) viewL - w * 0.05f else viewR + w * 0.05f,
             if (fromLeft) 1f else -1f,
             cityW * rr(0.06f, 0.08f),
             tree.x,
@@ -720,21 +771,29 @@ class WorldSim {
             val s = iter.next()
             s.glowScale += (s.glowTarget - s.glowScale) * min(1f, dt * 4f)
             if (s.held) continue
-            if (s.glowTaps >= 4) s.glowAlpha = max(0f, s.glowAlpha - dt * 0.6f)
+            s.lit += ((if (s.litOn) 1f else 0f) - s.lit) * min(1f, dt * 3f)
+            if (s.light > 0f) {
+                s.light = max(0f, s.light - dt)
+                if (s.light <= 0f) s.glowTarget = 1f
+            }
+            if (s.shield > 0f) s.shield = max(0f, s.shield - dt)
             if (s.fleeX != 0f || s.fleeY != 0f) {
+                // like a balloon: floats a little, and bounces off the screen edges at the same angle
                 s.x += s.fleeX * dt
                 s.y += s.fleeY * dt
-                val fd = exp(-1.4f * dt)
+                val fd = exp(-0.7f * dt)
                 s.fleeX *= fd
                 s.fleeY *= fd
-                if (abs(s.fleeX) + abs(s.fleeY) < 1f) {
+                val edge = s.t.reach * s.scale * 0.8f
+                if (s.x < edge && s.fleeX < 0f) s.fleeX = -s.fleeX * 0.85f
+                if (s.x > w - edge && s.fleeX > 0f) s.fleeX = -s.fleeX * 0.85f
+                if (s.y < edge && s.fleeY < 0f) s.fleeY = -s.fleeY * 0.85f
+                if (s.y > h - edge && s.fleeY > 0f) s.fleeY = -s.fleeY * 0.85f
+                if (abs(s.fleeX) + abs(s.fleeY) < m * 0.03f) {
                     s.fleeX = 0f
                     s.fleeY = 0f
                 }
-                if (s.y < -s.scale * 3f || s.y > h + s.scale * 3f) {
-                    iter.remove()
-                    continue
-                }
+                continue
             }
             if (s.t.kind == 2) {
                 s.y -= s.speed * 0.5f * dt
@@ -745,6 +804,57 @@ class WorldSim {
                 if (s.x < -s.scale * 2.5f || s.x > w + s.scale * 2.5f) iter.remove()
             }
         }
+    }
+
+    // Now and then a wind blows across the screen
+    private var windTimer = rr(30f, 60f)
+    private var windT = 0f
+    private var windDur = 0f
+    private var windDir = 1f
+    /** Sideways push of the wind right now, in pixels per second² (0 = calm). */
+    var windForce = 0f
+        private set
+    /** Wind streaks: (x, y, length, age, life). */
+    val streaks = ArrayList<FloatArray>()
+
+    private fun stepWind(dt: Float) {
+        val m = min(w, h)
+        if (windDur <= 0f) {
+            windTimer -= dt
+            if (windTimer <= 0f) {
+                windTimer = rr(45f, 100f)
+                windDur = rr(6f, 11f)
+                windT = 0f
+                windDir = if (Random.nextBoolean()) 1f else -1f
+            }
+            windForce = 0f
+        } else {
+            windT += dt
+            val env = sin((windT / windDur).coerceIn(0f, 1f) * 3.1416f)
+            // gusts inside the wind
+            val gust = 0.75f + 0.25f * sin(windT * 2.3f) * sin(windT * 0.9f + 1f)
+            windForce = windDir * env * gust * m * 0.7f
+            if (windT >= windDur) windDur = 0f
+            if (Random.nextFloat() < env * dt * 9f) {
+                streaks += floatArrayOf(
+                    if (windDir > 0) rr(-0.3f, 0.6f) * w else rr(0.4f, 1.3f) * w,
+                    h * rr(0.05f, 0.85f), m * rr(0.12f, 0.3f), 0f, rr(1.2f, 2.2f),
+                )
+            }
+            for (c in clouds) c.vx += windForce * 0.9f * dt
+            for (sw in swimmers) if (!sw.held) sw.x += windForce * 0.08f * dt
+        }
+        val it = streaks.iterator()
+        while (it.hasNext()) {
+            val st = it.next()
+            st[3] += dt
+            st[0] += windDir * w * 0.9f * dt
+            if (st[3] >= st[4]) it.remove()
+        }
+    }
+
+    private fun stepCreatureShields(dt: Float) {
+        for (s in swimmers.toList()) if (s.shield > 0f) repel(s.x, s.y, s.shieldR, dt, s)
     }
 
     /** Slowly turning cranes far in the background, just for atmosphere. */
@@ -773,7 +883,7 @@ class WorldSim {
                     val parkLeft = c.homeX < c.target.x + c.target.width / 2f
                     val park = if (parkLeft) c.homeX - tLen * 0.9f else c.homeX + tLen * 0.9f
                     val dir = if (parkLeft) 1f else -1f
-                    c.truck = Truck(if (parkLeft) -tLen else cityW + tLen, park, dir)
+                    c.truck = Truck(if (parkLeft) min(viewL, park) - tLen else max(viewR, park) + tLen, park, dir)
                     return
                 }
                 val canPick = t.state == 1 && t.load > 0
@@ -798,7 +908,7 @@ class WorldSim {
             }
             else -> {
                 c.x += sp * dt * (if (c.fromLeft) -1f else 1f)
-                if ((c.x < -cityW * 0.3f || c.x > cityW * 1.3f) && c.truck == null) cranes.remove(c)
+                if ((c.x < viewL - w * 0.4f || c.x > viewR + w * 0.4f) && c.truck == null) cranes.remove(c)
             }
         }
     }
@@ -812,6 +922,15 @@ class WorldSim {
                 if (abs(d) < sp * dt) {
                     t.x = t.parkX
                     t.state = 1
+                    // people jump off and unload equipment and materials for the crane
+                    repeat(Random.nextInt(2, 4)) { i ->
+                        val k = Worker(t.x + rr(-0.02f, 0.02f) * w, -t.dir, w * rr(0.03f, 0.045f), t.x, c.homeX)
+                        k.job = 6
+                        k.crane = c
+                        k.carrying = i % 2 == 0
+                        k.step = i * 1.3f
+                        workers += k
+                    }
                 } else {
                     t.x += sp * dt * (if (d > 0) 1f else -1f)
                 }
@@ -819,7 +938,7 @@ class WorldSim {
             1 -> {}
             else -> {
                 t.x += sp * dt * t.dir
-                if (t.x < -cityW * 0.3f || t.x > cityW * 1.3f) c.truck = null
+                if (t.x < viewL - w * 0.4f || t.x > viewR + w * 0.4f) c.truck = null
             }
         }
     }
@@ -895,6 +1014,28 @@ class WorldSim {
                 k.job == 4 -> k.tree?.let { it.x + it.width / 2f + it.width * 0.25f * k.dir }
                 else -> null
             }
+            if (k.job == 6) {
+                // carry from the truck to the crane and back, until the truck leaves
+                val c = k.crane
+                val t = c?.truck
+                if (c == null || t == null || t.state != 1 || c !in cranes) {
+                    k.job = 0
+                    k.carrying = false
+                    k.leaving = true
+                    k.dir = if (k.x < camX) -1f else 1f
+                    continue
+                }
+                val goal = if (k.carrying) c.homeX else t.x
+                val d = goal - k.x
+                if (abs(d) < k.speed * dt * 1.5f) {
+                    k.x = goal
+                    k.carrying = !k.carrying
+                } else {
+                    k.dir = if (d > 0) 1f else -1f
+                    k.x += k.dir * k.speed * dt
+                }
+                continue
+            }
             if (k.job == 5) {
                 // picking fruit, one by one, into the basket
                 k.pickTimer += dt
@@ -937,7 +1078,7 @@ class WorldSim {
                 }
             } else if (k.leaving) {
                 k.x += k.dir * k.speed * dt * 1.3f
-                if (k.x < -cityW * 0.1f || k.x > cityW * 1.1f) wi.remove()
+                if (k.x < viewL - w * 0.15f || k.x > viewR + w * 0.15f) wi.remove()
             } else {
                 k.x += k.dir * k.speed * dt
                 if (k.x < k.minX) k.dir = 1f
@@ -976,22 +1117,38 @@ class WorldSim {
     }
 
     private fun freeX(width: Float): Float? {
-        val cw = cityW
+        val cw = w
+        val l = viewL + viewW * 0.03f
+        val r = viewR - viewW * 0.03f - width
+        if (r <= l) return null
         repeat(18) {
-            val x = rr(cw * 0.02f, cw * 0.98f - width)
+            val x = rr(l, r)
             val ok = items.none { o -> x < o.x + o.width + cw * 0.03f && o.x < x + width + cw * 0.03f }
             if (ok) return x
         }
         return null
     }
 
-    /** No room left? Zoom the city out so the neighborhood can keep growing. */
+    /** No room left here: the camera wanders on to new land. */
     private fun makeRoom() {
-        if (targetScale > 0.3f) targetScale = max(0.3f, targetScale * 0.8f)
+        if (!dragging && camVel == 0f && Random.nextFloat() < 0.5f) {
+            camXTarget = camX + (if (Random.nextBoolean()) 1f else -1f) * w * rr(0.6f, 1.2f)
+            camTimer = rr(16f, 30f)
+        }
+    }
+
+    /** Forget a tree, plant or house far away from the camera, to keep the world light. */
+    private fun forgetFarItem(): Boolean {
+        val busy = cranes.map { it.target } + listOfNotNull(tower?.item) + workers.mapNotNull { it.tree }
+        val far = items.filter { it.kind in listOf(0, 1, 4) && it !in busy }
+            .maxByOrNull { abs(it.x - camX) } ?: return false
+        if (abs(far.x - camX) < w * 1.5f) return false
+        items.remove(far)
+        return true
     }
 
     private fun addSomething() {
-        if (items.size >= 60) return
+        if (items.size >= 60 && !forgetFarItem()) return
         val r = Random.nextFloat()
         when {
             cranes.size < 3 && r < 0.4f -> {
@@ -1000,9 +1157,9 @@ class WorldSim {
                 val floors = Random.nextInt(4, 10)
                 val item = WorldItem(2, x, bw, floorH * floors, floors)
                 items += item
-                val fromLeft = x > cityW / 2f
+                val fromLeft = x > camX
                 val home = if (fromLeft) x - w * 0.07f else x + bw + w * 0.07f
-                cranes += Crane(if (fromLeft) -w * 0.25f else cityW + w * 0.25f, home, item, fromLeft)
+                cranes += Crane(if (fromLeft) viewL - w * 0.25f else viewR + w * 0.25f, home, item, fromLeft)
             }
             tower == null && r < 0.55f -> {
                 val tw = w * 0.05f
@@ -1014,7 +1171,7 @@ class WorldSim {
                 repeat(Random.nextInt(2, 4)) { i ->
                     val fromLeft = Random.nextBoolean()
                     val k = Worker(
-                        if (fromLeft) -w * 0.05f * (i + 1) else cityW + w * 0.05f * (i + 1),
+                        if (fromLeft) viewL - w * 0.05f * (i + 1) else viewR + w * 0.05f * (i + 1),
                         if (fromLeft) 1f else -1f,
                         w * rr(0.03f, 0.045f),
                         item.x - w * 0.08f,
@@ -1025,6 +1182,12 @@ class WorldSim {
                     workers += k
                 }
                 tower = tj
+            }
+            r < 0.7f && still > 1.2f -> {
+                // bushes and flowers spring up quickly where the camera stops
+                val size = h * rr(0.03f, 0.06f)
+                val x = freeX(size) ?: return makeRoom()
+                items += WorldItem(4, x, size, size, 0)
             }
             r < 0.85f -> {
                 val size = h * rr(0.1f, 0.18f)
@@ -1094,6 +1257,23 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
     // creatures (dark silhouettes against the glowing lava; a searchlight paints them in color)
     for (s in world.swimmers) {
         val bobY = sin(s.x / (w * 0.08f) + s.bob) * s.scale * 0.08f
+        // the bulb's strong light, falling on the creature
+        val strong = if (s.light > 0f) (min(1f, (s.lightMax - s.light) * 3f) * min(1f, s.light / 1.2f)) else 0f
+        var bulbX = s.x
+        var bulbY = s.y
+        s.t.parts.firstOrNull { it[3] > 0f }?.let {
+            bulbX = s.x + it[0] * s.scale * s.dir
+            bulbY = s.y + bobY + it[1] * s.scale
+        }
+        if (strong > 0.01f) {
+            val lr = s.scale * 2.6f
+            val lc = Color(0xFFFFF0C8)
+            drawCircle(
+                Brush.radialGradient(listOf(lc.copy(alpha = 0.45f * strong), lc.copy(alpha = 0.12f * strong), Color.Transparent), center = Offset(bulbX, bulbY), radius = lr),
+                radius = lr, center = Offset(bulbX, bulbY),
+            )
+        }
+        val tint = Color.hsv(wrapHue(s.bob * 57f), 0.45f, 1f)
         for (pt in s.t.parts) {
             val cx = s.x + pt[0] * s.scale * s.dir
             val cy = s.y + bobY + pt[1] * s.scale
@@ -1109,10 +1289,11 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
                 drawCircle(Color.White.copy(alpha = 0.9f * s.glowAlpha), radius = r * 0.6f * s.glowScale, center = Offset(cx, cy))
             } else {
                 drawCircle(SIL.copy(alpha = 0.78f), radius = r, center = Offset(cx, cy))
-                val lit = world.beamLight(cx, cy)
+                val near = strong * (1f - hypot(cx - bulbX, cy - bulbY) / (s.scale * 2.4f)).coerceIn(0f, 1f)
+                val lit = maxOf(world.beamLight(cx, cy), s.lit * 0.85f, near)
                 if (lit > 0.02f) {
-                    val tint = Color.hsv(wrapHue(s.bob * 57f), 0.45f, 1f)
-                    drawCircle(tint.copy(alpha = 0.6f * lit), radius = r, center = Offset(cx, cy))
+                    val warm = if (near > s.lit) Color(0xFFFFE7B0) else tint
+                    drawCircle(warm.copy(alpha = 0.7f * lit), radius = r, center = Offset(cx, cy))
                     // a little texture: spots that only show in the light
                     drawCircle(Color.White.copy(alpha = 0.35f * lit), radius = r * 0.25f, center = Offset(cx - r * 0.3f, cy - r * 0.2f))
                     drawCircle(Color.White.copy(alpha = 0.25f * lit), radius = r * 0.15f, center = Offset(cx + r * 0.35f, cy + r * 0.15f))
@@ -1121,26 +1302,35 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
         }
     }
 
+    // light shields around creatures whose bulb was touched
+    for (s in world.swimmers) {
+        if (s.shield <= 0f) continue
+        val sa = (min(1f, (s.lightMax - s.shield) * 4f) * min(1f, s.shield / 0.8f)).coerceIn(0f, 1f)
+        val r = s.shieldR * (0.96f + 0.04f * sin(s.shield * 5f))
+        val c = Offset(s.x, s.y)
+        drawCircle(
+            Brush.radialGradient(0f to Color.Transparent, 0.75f to Color(0xFFFFF0C8).copy(alpha = 0.08f * sa), 0.95f to Color(0xFFFFF0C8).copy(alpha = 0.4f * sa), 1f to Color.Transparent, center = c, radius = r),
+            radius = r, center = c,
+        )
+        drawCircle(Color.White.copy(alpha = 0.5f * sa), radius = r * 0.94f, center = c, style = Stroke(width = 1.5.dp.toPx()))
+    }
+
     val a = (world.presence * (0.5f + 0.5f * clarity)).coerceIn(0f, 1f)
     if (a <= 0.01f) return
     // draw the world in its own layer so it fades in/out as one, like a dream
     drawContext.canvas.saveLayer(Rect(Offset.Zero, size), Paint().apply { alpha = a })
 
+    // endless land: far mountains and nearer hills, moving slower than the city (depth)
+    landLayer(world, 0.25f, h * 0.06f, h * 0.24f, 11.3f, Color(0xFF1A1830).copy(alpha = 0.75f))
+    landLayer(world, 0.55f, h * 0.015f, h * 0.07f, 3.7f, Color(0xFF0E0C18).copy(alpha = 0.9f))
     // ground
     drawRect(SIL.copy(alpha = 0.92f), topLeft = Offset(0f, gy), size = Size(w, h - gy))
-    val hillShift = -world.camX * world.scale * world.camZoom * 0.35f
-    val hillSpan = w * 1.6f
-    for (k in -1..1) {
-        val ox = ((hillShift % hillSpan) + hillSpan) % hillSpan + k * hillSpan
-        drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.35f, center = Offset(ox + w * 0.2f, gy + w * 0.3f))
-        drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.4f, center = Offset(ox + w * 0.85f, gy + w * 0.36f))
-    }
 
-    // the city, zoomed out as it grows (scaled around the ground line), seen by the drifting camera
-    val sc = world.scale * world.camZoom
+    // the city, seen by the drifting camera (scaled around the ground line)
+    val sc = world.camZoom
     withTransform({
         scale(sc, sc, pivot = Offset(w / 2f, gy))
-        translate(-(world.cityW - w) / 2f - world.camX, 0f)
+        translate(w / 2f - world.camX, 0f)
     }) {
         drawCity(world, gy)
     }
@@ -1148,11 +1338,54 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
     drawContext.canvas.restore()
 }
 
+/** Smooth endless ridge, 0..1, for world position [v] (in screen widths). */
+private fun ridge(v: Float, seed: Float): Float {
+    val r = sin(v * 2.1f + seed) * 0.45f + sin(v * 5.3f + seed * 1.7f) * 0.3f +
+        sin(v * 12.7f + seed * 2.3f) * 0.17f + sin(v * 29.1f + seed * 3.1f) * 0.08f
+    return (r + 1f) / 2f
+}
+
+/** A layer of mountains or hills that moves [parallax] times as fast as the city. */
+private fun DrawScope.landLayer(world: WorldSim, parallax: Float, minH: Float, maxH: Float, seed: Float, color: Color) {
+    val w = size.width
+    val gy = world.groundY
+    val zoom = 1f + (world.camZoom - 1f) * parallax
+    val path = Path().apply {
+        moveTo(0f, gy + 2f)
+        var sx = 0f
+        val step = 6.dp.toPx()
+        while (sx <= w + step) {
+            val u = (sx - w / 2f) / zoom + world.camX * parallax
+            val y = gy - (minH + (maxH - minH) * ridge(u / w, seed)) * zoom
+            lineTo(sx, y)
+            sx += step
+        }
+        lineTo(w + step, gy + 2f)
+        close()
+    }
+    drawPath(path, color)
+}
+
 private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
     val w = world.w
     val h = world.h
     for (it in world.items) {
         when (it.kind) {
+            4 -> { // bush with little flowers
+                val g = it.grow
+                val r = it.width * 0.35f * g
+                if (r > 0.5f) {
+                    val cx = it.x + it.width / 2f
+                    drawCircle(SIL, radius = r, center = Offset(cx, gy - r * 0.6f))
+                    drawCircle(SIL, radius = r * 0.75f, center = Offset(cx - r * 0.8f, gy - r * 0.35f))
+                    drawCircle(SIL, radius = r * 0.75f, center = Offset(cx + r * 0.8f, gy - r * 0.35f))
+                    if (g > 0.7f) for (f in 0 until 3) {
+                        val fx = cx + (f - 1) * r * 0.7f
+                        val fy = gy - r * (1.1f + 0.25f * ((it.seed + f * 7) % 3))
+                        drawCircle(Color.hsv(((it.seed * 37 + f * 90) % 360).toFloat(), 0.5f, 1f).copy(alpha = (g - 0.7f) / 0.3f * 0.8f), radius = r * 0.16f, center = Offset(fx, fy))
+                    }
+                }
+            }
             0 -> { // tree
                 val g = it.grow
                 val trunkW = it.width * 0.16f
@@ -1252,7 +1485,7 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
     // slowly turning cranes far in the background
     val bgA = 0.35f
     for (i in 0 until 2) {
-        val bx = world.cityW * (0.15f + 0.7f * i)
+        val bx = world.viewL + world.viewW * (0.15f + 0.7f * i)
         val top = gy - h * (0.5f + 0.08f * i)
         val bw = max(1.5f, w * 0.003f)
         val col = SIL.copy(alpha = bgA)
@@ -1515,6 +1748,16 @@ fun DrawScope.drawClouds(world: WorldSim) {
             drawCircle(Color(0xFFFF8FA3).copy(alpha = 0.35f * a), radius = c.size * 0.1f, center = Offset(c.x - c.size * 0.45f, c.y + c.size * 0.08f))
             drawCircle(Color(0xFFFF8FA3).copy(alpha = 0.35f * a), radius = c.size * 0.1f, center = Offset(c.x + c.size * 0.45f, c.y + c.size * 0.08f))
         }
+    }
+}
+
+/** Wind streaks: thin soft lines flying across the screen. */
+fun DrawScope.drawWind(world: WorldSim) {
+    for (st in world.streaks) {
+        val a = sin((st[3] / st[4]).coerceIn(0f, 1f) * 3.1416f) * 0.22f
+        if (a <= 0.01f) continue
+        val y = st[1] + sin(st[3] * 3f + st[1]) * st[2] * 0.08f
+        drawLine(Color.White.copy(alpha = a), Offset(st[0], y), Offset(st[0] - st[2], y + st[2] * 0.03f), 1.5.dp.toPx())
     }
 }
 

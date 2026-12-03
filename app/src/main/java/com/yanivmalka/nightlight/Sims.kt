@@ -202,6 +202,7 @@ class Echo(
 ) {
     var age = 0f
     var angle = Random.nextFloat() * 0.6f - 0.3f
+    var windVx = 0f
 }
 
 class LavaSim {
@@ -228,6 +229,7 @@ class LavaSim {
     val echoes = ArrayList<Echo>()
     private var echoUntil = 0f
     private var echoTimer = 0f
+    private var echoCount = 0
 
     /** After a shake, walls are off for a moment so things can roll off the screen. */
     private var wallsOff = 0f
@@ -275,7 +277,7 @@ class LavaSim {
         while (iterB.hasNext()) {
             val b = iterB.next()
             if (b === held) {
-                b.grow = min(1.6f, b.grow + dt * 0.55f) // keeps growing while you hold
+                b.grow = min(1.7f, b.grow + dt * 1.1f) // keeps growing while you hold
                 continue
             }
             if (!b.alive) {
@@ -571,10 +573,11 @@ class LavaSim {
     }
 
     private fun stepEchoes(dt: Float, m: Float) {
-        if (drawings.isNotEmpty() && clock < echoUntil) {
+        if (drawings.isNotEmpty() && clock < echoUntil && echoCount < 10) {
             echoTimer -= dt
             if (echoTimer <= 0f && echoes.size < 9) {
-                echoTimer = rnd(2.5f, 6f)
+                echoTimer = rnd(2.5f, 5f)
+                echoCount++
                 val near = Random.nextFloat() * Random.nextFloat() // mostly far away
                 val depth = 1f - near
                 val dir = if (Random.nextBoolean()) 1f else -1f
@@ -602,7 +605,8 @@ class LavaSim {
         while (it.hasNext()) {
             val e = it.next()
             e.age += dt
-            e.x += e.vx * dt
+            e.x += (e.vx + e.windVx) * dt
+            e.windVx *= exp(-0.8f * dt)
             e.y += e.vy * dt
             e.angle += e.spin * dt
             if (e.age >= e.life) it.remove()
@@ -659,16 +663,85 @@ class LavaSim {
             pop(hit)
             listener?.invoke(Haptic.POP)
         } else {
-            splash(pos, 10, 0.25f)
-            listener?.invoke(Haptic.SPLASH)
+            // a little tap makes a little bubble
+            smallBubble(pos)
+            splash(pos, 6, 0.2f)
+            listener?.invoke(Haptic.SMALL)
         }
     }
 
+    private fun smallBubble(pos: Offset) {
+        val small = blobs.filter { it.spawned && it.alive && it.r < min(w, h) * 0.1f }
+        if (small.size >= 10) pop(small.first())
+        val b = Blob(pos.x, pos.y, min(w, h) * rnd(0.05f, 0.08f), rnd(-25f, 25f), Random.nextFloat() * 6.283f)
+        b.grow = 0.2f
+        b.spawned = true
+        b.vy = -min(w, h) * 0.08f
+        blobs += b
+    }
+
+    /** A light shield somewhere (on a creature): lava, shapes and droplets are pushed away. */
+    fun repelAt(x: Float, y: Float, r: Float, dt: Float) {
+        val m = min(w, h)
+        for (b in blobs) {
+            if (!b.alive || b === held) continue
+            val dx = b.x - x
+            val dy = b.y - y
+            val d = hypot(dx, dy).coerceAtLeast(1f)
+            val touch = r + b.r * b.grow * 0.45f
+            if (d < touch) {
+                val f = (1f - d / touch) * m * 9f * dt
+                b.vx += dx / d * f
+                b.vy += dy / d * f
+            }
+        }
+        for (o in shapes) {
+            if (o.held) continue
+            val dx = o.x - x
+            val dy = o.y - y
+            val d = hypot(dx, dy).coerceAtLeast(1f)
+            val touch = r + o.reach * o.scale * 0.8f
+            if (d < touch) {
+                val f = (1f - d / touch) * m * 10f * dt
+                o.vx += dx / d * f
+                o.vy += dy / d * f
+            }
+        }
+        for (p in bubbles) {
+            val dx = p.x - x
+            val dy = p.y - y
+            val d = hypot(dx, dy).coerceAtLeast(1f)
+            if (d < r) {
+                p.vx += dx / d * m * 6f * dt
+                p.vy += dy / d * m * 6f * dt
+            }
+        }
+    }
+
+    /** The wind pushes everything sideways a little; light things more. [force] in px/s². */
+    fun wind(force: Float, dt: Float) {
+        if (force == 0f) return
+        for (b in blobs) if (b.alive && b !== held) b.vx += force * 0.25f * dt
+        for (s in shapes) if (!s.held) {
+            s.vx += force * 0.8f * dt
+            s.spin += force / min(w, h) * 0.4f * dt
+        }
+        for (p in bubbles) p.vx += force * 1.5f * dt
+        for (e in echoes) e.windVx += force * 0.5f * dt * (1.2f - e.depth)
+    }
+
+    /** A long press turns the growing bubble into a special shape (star, candle, key, heart...). */
+    fun holdToShape(pos: Offset) {
+        held?.let { blobs.remove(it) }
+        held = null
+        spawnShape(pos, favorite = true)
+    }
+
     /** Double tap: a funny lava shape appears, floats a bit and dissolves. */
-    fun spawnShape(pos: Offset, haptic: Boolean = true) {
+    fun spawnShape(pos: Offset, haptic: Boolean = true, favorite: Boolean = false) {
         if (w <= 0f) return
         // stars, candles, keys and hearts come up more often
-        var idx = if (Random.nextFloat() < 0.55f) FAVORITES.random() else Random.nextInt(SHAPES.size)
+        var idx = if (favorite || Random.nextFloat() < 0.55f) FAVORITES.random() else Random.nextInt(SHAPES.size)
         if (idx == lastShape) idx = (idx + 1) % SHAPES.size
         lastShape = idx
         val scale = min(w, h) * 0.15f
@@ -846,7 +919,9 @@ class LavaSim {
         val stride = (parts.size / 120).coerceAtLeast(2)
         drawings += Array((parts.size + stride - 1) / stride) { i -> parts[i * stride].copyOf().also { it[2] = r * 1.15f } }
         if (drawings.size > 5) drawings.removeAt(0)
-        echoUntil = clock + 180f
+        // at most 10 echoes, within about a minute
+        echoUntil = clock + 60f
+        echoCount = 0
         echoTimer = rnd(2f, 4f)
         if (shapes.size > 4) shapes.removeAt(0)
         drawing.clear()
@@ -857,10 +932,10 @@ class LavaSim {
     fun startHold(pos: Offset) {
         if (w <= 0f) return
         // keep the lamp from getting crowded
-        val userBlobs = blobs.filter { it.spawned && it.alive }
+        val userBlobs = blobs.filter { it.spawned && it.alive && it.r >= min(w, h) * 0.1f }
         if (userBlobs.size >= 6) userBlobs.first().let { pop(it) }
         val b = Blob(pos.x, pos.y, min(w, h) * 0.2f, rnd(-25f, 25f), Random.nextFloat() * 6.283f)
-        b.grow = 0.1f
+        b.grow = 0.5f
         b.spawned = true
         blobs += b
         held = b
