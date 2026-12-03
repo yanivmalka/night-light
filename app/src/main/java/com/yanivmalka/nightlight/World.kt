@@ -8,6 +8,7 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -120,58 +121,87 @@ class Swimmer(
     val bob: Float,
 )
 
-/** Something growing in the background world: 0 tree, 1 house, 2 building (built by a crane). */
-class WorldItem(val kind: Int, val x: Float, val width: Float, val height: Float, val floors: Int) {
+/**
+ * Something in the background city: 0 tree, 1 house, 2 building (crane), 3 stone tower (workers).
+ * For buildings [built] counts half-floor panels; for towers it counts stones.
+ */
+class WorldItem(val kind: Int, var x: Float, val width: Float, val height: Float, val floors: Int) {
     var grow = 0f
     var built = 0
     val seed = Random.nextInt(1000)
+    val target get() = if (kind == 2) floors * 2 else floors
 }
 
-class Crane(var x: Float, val homeX: Float, val target: WorldItem, val fromLeft: Boolean) {
-    var state = 0 // 0 driving in, 1 lifting floors, 2 driving away
-    var hookT = 0f
+class Crane(var x: Float, var homeX: Float, val target: WorldItem, val fromLeft: Boolean) {
+    var state = 0 // 0 driving in, 1 working, 2 driving away
+    var hookT = 0f // 0..1 one lift cycle: down to truck, up, across, down onto the building
+    var carrying = false
 }
 
-/** A little construction worker with a hard hat, walking around the site. */
-class Worker(var x: Float, var dir: Float, val speed: Float, val minX: Float, val maxX: Float) {
+/** Delivery truck bringing building panels for the crane. */
+class Truck(var x: Float, var parkX: Float, val dir: Float) {
+    var state = 0 // 0 arriving, 1 parked, 2 leaving
+    var load = 3
+}
+
+/** A little construction worker with a hard hat. */
+class Worker(var x: Float, var dir: Float, val speed: Float, var minX: Float, var maxX: Float) {
     var step = Random.nextFloat() * 6.283f
     var leaving = false
+    var job = 0 // 0 wander, 1 walk to stone pile, 2 carry stone to tower, 3 go climb
+    var carrying = false
+    var lift = 0f // height above ground while climbing
+    var waving = false
+}
+
+/** Workers build a stone tower by hand, one climbs it, waves, and climbs down. */
+class TowerJob(val item: WorldItem, var pileX: Float) {
+    val crew = ArrayList<Worker>()
+    var climbState = 0 // 0 building, 1 climbing up, 2 waving on top, 3 climbing down, 4 done
+    var climbT = 0f
 }
 
 class WorldSim {
-    val workers = ArrayList<Worker>()
-    /** How present the dream world is (0..1): grows while you play, fades like a dream when you stop. */
-    var presence = 0f
-        private set
-    private var lastTouch = -1000f
-    var enabled = true
-
-    /** Call on any touch: keeps the dream world alive. */
-    fun touched() {
-        lastTouch = clock
-    }
-
     var w = 0f
     var h = 0f
     var density = 1f
     val swimmers = ArrayList<Swimmer>()
     val items = ArrayList<WorldItem>()
+    val workers = ArrayList<Worker>()
     var crane: Crane? = null
+    var truck: Truck? = null
+    var tower: TowerJob? = null
     private var clock = 0f
     private var swimTimer = 5f
     private var buildTimer = 3f
+    private var lastTouch = -1000f
+
+    /** City camera: zooms out as the city grows (1 = normal, smaller = see more). */
+    var scale = 1f
+        private set
+    private var targetScale = 1f
+    /** Logical width of the city at the current zoom. */
+    val cityW get() = if (scale > 0f) w / scale else w
+
+    /** How present the dream world is (0..1): grows while you play, fades like a dream when you stop. */
+    var presence = 0f
+        private set
 
     val groundY get() = h * 0.9f
+    val floorH get() = h * 0.035f
+    val stoneH get() = h * 0.02f
+
+    fun touched() {
+        lastTouch = clock
+    }
 
     fun ensure(width: Float, height: Float, dens: Float) {
         density = dens
         if (width != w || height != h) {
             w = width
             h = height
-            items.clear()
             swimmers.clear()
-            workers.clear()
-            crane = null
+            clearWorld()
         }
     }
 
@@ -179,19 +209,77 @@ class WorldSim {
         items.clear()
         workers.clear()
         crane = null
+        truck = null
+        tower = null
+        scale = 1f
+        targetScale = 1f
     }
 
     fun step(dt: Float, creatures: Boolean, building: Boolean) {
         if (w <= 0f) return
         clock += dt
-        val m = min(w, h)
+        stepCreatures(dt, creatures, building)
 
-        // creatures passing by
+        // the dream world: appears while you play, fades away ~1 minute after the last touch
+        val alive = building && clock - lastTouch < 60f
+        presence = if (alive) min(1f, presence + dt / 3f) else max(0f, presence - dt / 15f)
+        if (presence <= 0f && !alive && items.isNotEmpty()) clearWorld()
+        if (presence <= 0f) return
+
+        // zoom out smoothly, keeping the city centered
+        if (scale != targetScale) {
+            val oldW = cityW
+            val ns = scale + (targetScale - scale) * min(1f, dt * 0.6f)
+            scale = if (abs(ns - targetScale) < 0.001f) targetScale else ns
+            shiftAll((cityW - oldW) / 2f)
+        }
+
+        if (alive && presence > 0.3f) {
+            buildTimer -= dt
+            if (buildTimer <= 0f) {
+                buildTimer = rr(7f, 14f)
+                addSomething()
+            }
+        }
+        for (it in items) {
+            when (it.kind) {
+                0 -> it.grow = min(1f, it.grow + dt / 10f)
+                1 -> it.grow = min(1f, it.grow + dt / 5f)
+                else -> it.grow = 1f
+            }
+        }
+        stepCrane(dt)
+        stepTruck(dt)
+        stepTower(dt)
+        stepWorkers(dt)
+    }
+
+    private fun shiftAll(d: Float) {
+        if (d == 0f) return
+        items.forEach { it.x += d }
+        workers.forEach {
+            it.x += d
+            it.minX += d
+            it.maxX += d
+        }
+        crane?.let {
+            it.x += d
+            it.homeX += d
+        }
+        truck?.let {
+            it.x += d
+            it.parkX += d
+        }
+        tower?.let { it.pileX += d }
+    }
+
+    private fun stepCreatures(dt: Float, creatures: Boolean, building: Boolean) {
+        val m = min(w, h)
         if (creatures) {
             swimTimer -= dt
             if (swimTimer <= 0f) {
                 swimTimer = rr(14f, 28f)
-                spawnCreature(building)
+                spawnCreature(building && presence > 0.3f)
             }
         }
         val iter = swimmers.iterator()
@@ -206,80 +294,191 @@ class WorldSim {
                 if (s.x < -s.scale * 2.5f || s.x > w + s.scale * 2.5f) iter.remove()
             }
         }
+    }
 
-        // the dream world: appears while you play, fades away ~1 minute after the last touch
-        val alive = enabled && building && clock - lastTouch < 60f
-        presence = if (alive) min(1f, presence + dt / 3f) else max(0f, presence - dt / 15f)
-        if (presence <= 0f && !alive && (items.isNotEmpty() || crane != null)) clearWorld()
-
-        // the world slowly builds itself
-        if (alive && presence > 0.3f) {
-            buildTimer -= dt
-            if (buildTimer <= 0f) {
-                buildTimer = rr(12f, 24f)
-                addSomething()
+    private fun stepCrane(dt: Float) {
+        val c = crane ?: return
+        val sp = cityW * 0.06f
+        when (c.state) {
+            0 -> {
+                val d = c.homeX - c.x
+                if (abs(d) < sp * dt) {
+                    c.x = c.homeX
+                    c.state = 1
+                    spawnSiteWorkers(c.target)
+                } else {
+                    c.x += sp * dt * (if (d > 0) 1f else -1f)
+                }
             }
-        }
-        for (it in items) {
-            when (it.kind) {
-                0 -> it.grow = min(1f, it.grow + dt / 10f)
-                1 -> it.grow = min(1f, it.grow + dt / 5f)
-                else -> it.grow = 1f
-            }
-        }
-        crane?.let { c ->
-            val sp = w * 0.06f
-            when (c.state) {
-                0 -> {
-                    val d = c.homeX - c.x
-                    if (abs(d) < sp * dt) {
-                        c.x = c.homeX
-                        c.state = 1
-                    } else {
-                        c.x += sp * dt * (if (d > 0) 1f else -1f)
+            1 -> {
+                val t = truck
+                if (t == null) {
+                    // order a delivery: the truck parks on the far side of the building
+                    val tLen = c.target.width * 1.1f
+                    val parkLeft = c.homeX > c.target.x
+                    val park = if (parkLeft) c.target.x - tLen * 0.55f else c.target.x + c.target.width + tLen * 0.55f
+                    val dir = if (parkLeft) 1f else -1f
+                    truck = Truck(if (parkLeft) -tLen else cityW + tLen, park, dir)
+                    return
+                }
+                val canPick = t.state == 1 && t.load > 0
+                if (c.carrying || (c.hookT < 0.25f && canPick) || c.hookT >= 0.25f) {
+                    c.hookT += dt / 5f
+                }
+                if (c.hookT >= 0.25f && !c.carrying && canPick) {
+                    c.carrying = true
+                    t.load--
+                }
+                if (c.hookT >= 1f) {
+                    c.hookT = 0f
+                    if (c.carrying) c.target.built++
+                    c.carrying = false
+                    if (c.target.built >= c.target.target) {
+                        c.state = 2
+                        workers.filter { it.job == 0 }.forEach { it.leaving = true }
+                        if (t.state != 2) t.state = 2
                     }
                 }
+                if (t.state == 1 && t.load == 0 && !c.carrying && c.hookT < 0.25f) t.state = 2
+            }
+            else -> {
+                c.x += sp * dt * (if (c.fromLeft) -1f else 1f)
+                if (c.x < -cityW * 0.3f || c.x > cityW * 1.3f) crane = null
+            }
+        }
+    }
+
+    private fun stepTruck(dt: Float) {
+        val t = truck ?: return
+        val sp = cityW * 0.1f
+        when (t.state) {
+            0 -> {
+                val d = t.parkX - t.x
+                if (abs(d) < sp * dt) {
+                    t.x = t.parkX
+                    t.state = 1
+                } else {
+                    t.x += sp * dt * (if (d > 0) 1f else -1f)
+                }
+            }
+            1 -> {}
+            else -> {
+                t.x += sp * dt * t.dir
+                if (t.x < -cityW * 0.3f || t.x > cityW * 1.3f) truck = null
+            }
+        }
+    }
+
+    private fun stepTower(dt: Float) {
+        val tj = tower ?: return
+        val item = tj.item
+        if (item.built >= item.target && tj.climbState == 0) {
+            val climber = tj.crew.firstOrNull()
+            if (climber == null) {
+                tj.climbState = 4
+            } else {
+                tj.crew.forEach { it.job = 0; it.carrying = false }
+                climber.job = 3
+                climber.minX = item.x
+                climber.maxX = item.x + item.width
+            }
+        }
+        val climber = tj.crew.firstOrNull()
+        if (climber != null && climber.job == 3) {
+            val towerH = item.built * stoneH
+            val atBase = abs(climber.x - (item.x + item.width / 2f)) < item.width * 0.4f
+            when (tj.climbState) {
+                0 -> if (atBase) tj.climbState = 1
                 1 -> {
-                    c.hookT += dt / 3.5f
-                    if (workers.isEmpty()) {
-                        val t = c.target
-                        repeat(Random.nextInt(2, 4)) {
-                            workers += Worker(
-                                rr(t.x - w * 0.05f, t.x + t.width + w * 0.05f),
-                                if (Random.nextBoolean()) 1f else -1f,
-                                w * rr(0.015f, 0.03f),
-                                t.x - w * 0.08f,
-                                t.x + t.width + w * 0.08f,
-                            )
-                        }
-                    }
-                    if (c.hookT >= 1f) {
-                        c.hookT = 0f
-                        c.target.built++
-                        if (c.target.built >= c.target.floors) {
-                            c.state = 2
-                            workers.forEach { it.leaving = true }
-                        }
+                    tj.climbT += dt / 3f
+                    climber.lift = towerH * min(1f, tj.climbT)
+                    if (tj.climbT >= 1f) {
+                        tj.climbState = 2
+                        tj.climbT = 0f
+                        climber.waving = true
                     }
                 }
-                else -> {
-                    c.x += sp * dt * (if (c.fromLeft) -1f else 1f)
-                    if (c.x < -w * 0.3f || c.x > w * 1.3f) crane = null
+                2 -> {
+                    tj.climbT += dt / 2.5f
+                    if (tj.climbT >= 1f) {
+                        tj.climbState = 3
+                        tj.climbT = 0f
+                        climber.waving = false
+                    }
+                }
+                3 -> {
+                    tj.climbT += dt / 3f
+                    climber.lift = towerH * max(0f, 1f - tj.climbT)
+                    if (tj.climbT >= 1f) {
+                        climber.lift = 0f
+                        tj.climbState = 4
+                    }
                 }
             }
         }
+        if (tj.climbState == 4) {
+            tj.crew.forEach {
+                it.job = 0
+                it.leaving = true
+            }
+            tower = null
+        }
+    }
+
+    private fun stepWorkers(dt: Float) {
+        val tj = tower
         val wi = workers.iterator()
         while (wi.hasNext()) {
             val k = wi.next()
-            k.x += k.dir * k.speed * dt
-            k.step += dt * 8f
-            if (k.leaving) {
-                if (k.x < -w * 0.1f || k.x > w * 1.1f) wi.remove()
+            val walking = k.lift == 0f
+            if (walking) k.step += dt * 8f
+            val goal: Float? = when {
+                k.leaving -> null
+                k.job == 1 && tj != null -> tj.pileX
+                k.job == 2 && tj != null -> tj.item.x + tj.item.width / 2f
+                k.job == 3 && tj != null -> tj.item.x + tj.item.width / 2f
+                else -> null
+            }
+            if (goal != null) {
+                val d = goal - k.x
+                if (abs(d) < k.speed * dt * 1.5f) {
+                    k.x = goal
+                    when (k.job) {
+                        1 -> {
+                            k.carrying = true
+                            k.job = 2
+                        }
+                        2 -> {
+                            k.carrying = false
+                            tj!!.item.built++
+                            k.job = if (tj.item.built < tj.item.target) 1 else 0
+                        }
+                    }
+                } else if (k.lift == 0f) {
+                    k.dir = if (d > 0) 1f else -1f
+                    k.x += k.dir * k.speed * dt
+                }
+            } else if (k.leaving) {
+                k.x += k.dir * k.speed * dt * 1.3f
+                if (k.x < -cityW * 0.1f || k.x > cityW * 1.1f) wi.remove()
             } else {
+                k.x += k.dir * k.speed * dt
                 if (k.x < k.minX) k.dir = 1f
                 if (k.x > k.maxX) k.dir = -1f
                 if (Random.nextFloat() < dt * 0.15f) k.dir = -k.dir
             }
+        }
+    }
+
+    private fun spawnSiteWorkers(t: WorldItem) {
+        repeat(Random.nextInt(2, 4)) {
+            workers += Worker(
+                rr(t.x - cityW * 0.04f, t.x + t.width + cityW * 0.04f),
+                if (Random.nextBoolean()) 1f else -1f,
+                cityW * rr(0.015f, 0.03f),
+                t.x - cityW * 0.07f,
+                t.x + t.width + cityW * 0.07f,
+            )
         }
     }
 
@@ -300,34 +499,66 @@ class WorldSim {
     }
 
     private fun freeX(width: Float): Float? {
-        repeat(14) {
-            val x = rr(w * 0.03f, w * 0.97f - width)
-            val ok = items.none { o -> x < o.x + o.width + w * 0.02f && o.x < x + width + w * 0.02f }
+        val cw = cityW
+        repeat(18) {
+            val x = rr(cw * 0.02f, cw * 0.98f - width)
+            val ok = items.none { o -> x < o.x + o.width + cw * 0.03f && o.x < x + width + cw * 0.03f }
             if (ok) return x
         }
         return null
     }
 
+    /** No room left? Zoom the city out so the neighborhood can keep growing. */
+    private fun makeRoom() {
+        if (targetScale > 0.3f) targetScale = max(0.3f, targetScale * 0.8f)
+    }
+
     private fun addSomething() {
-        if (items.size >= 14) return
-        val wantBuilding = crane == null && items.count { it.kind == 2 } < 3 && Random.nextFloat() < 0.45f
-        if (wantBuilding) {
-            val bw = w * rr(0.11f, 0.16f)
-            val x = freeX(bw) ?: return
-            val floors = Random.nextInt(4, 10)
-            val item = WorldItem(2, x, bw, h * 0.035f * floors, floors)
-            items += item
-            val fromLeft = x > w / 2f
-            val home = (if (fromLeft) x - w * 0.06f else x + bw + w * 0.06f)
-            crane = Crane(if (fromLeft) -w * 0.25f else w * 1.25f, home, item, fromLeft)
-        } else if (Random.nextFloat() < 0.6f) {
-            val size = h * rr(0.1f, 0.18f)
-            val x = freeX(size * 0.6f) ?: return
-            items += WorldItem(0, x, size * 0.6f, size, 0)
-        } else {
-            val hw = w * rr(0.1f, 0.14f)
-            val x = freeX(hw) ?: return
-            items += WorldItem(1, x, hw, hw * 0.75f, 0)
+        if (items.size >= 60) return
+        val r = Random.nextFloat()
+        when {
+            crane == null && r < 0.35f -> {
+                val bw = w * rr(0.11f, 0.16f)
+                val x = freeX(bw) ?: return makeRoom()
+                val floors = Random.nextInt(4, 10)
+                val item = WorldItem(2, x, bw, floorH * floors, floors)
+                items += item
+                val fromLeft = x > cityW / 2f
+                val home = if (fromLeft) x - w * 0.07f else x + bw + w * 0.07f
+                crane = Crane(if (fromLeft) -w * 0.25f else cityW + w * 0.25f, home, item, fromLeft)
+            }
+            tower == null && r < 0.55f -> {
+                val tw = w * 0.05f
+                val x = freeX(tw + w * 0.1f) ?: return makeRoom()
+                val stones = Random.nextInt(7, 11)
+                val item = WorldItem(3, x + w * 0.1f, tw, stoneH * stones, stones)
+                items += item
+                val tj = TowerJob(item, x + w * 0.02f)
+                repeat(Random.nextInt(2, 4)) { i ->
+                    val fromLeft = Random.nextBoolean()
+                    val k = Worker(
+                        if (fromLeft) -w * 0.05f * (i + 1) else cityW + w * 0.05f * (i + 1),
+                        if (fromLeft) 1f else -1f,
+                        w * rr(0.03f, 0.045f),
+                        item.x - w * 0.08f,
+                        item.x + item.width + w * 0.08f,
+                    )
+                    k.job = 1
+                    tj.crew += k
+                    workers += k
+                }
+                tower = tj
+            }
+            r < 0.8f -> {
+                val size = h * rr(0.1f, 0.18f)
+                val x = freeX(size * 0.6f) ?: return makeRoom()
+                items += WorldItem(0, x, size * 0.6f, size, 0)
+            }
+            else -> {
+                val hw = w * rr(0.1f, 0.14f)
+                val x = freeX(hw) ?: return makeRoom()
+                items += WorldItem(1, x, hw, hw * 0.75f, 0)
+            }
         }
     }
 }
@@ -370,6 +601,21 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
     drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.35f, center = Offset(w * 0.2f, gy + w * 0.3f))
     drawCircle(SIL.copy(alpha = 0.92f), radius = w * 0.4f, center = Offset(w * 0.85f, gy + w * 0.36f))
 
+    // the city, zoomed out as it grows (scaled around the ground line)
+    val sc = world.scale
+    withTransform({
+        scale(sc, sc, pivot = Offset(w / 2f, gy))
+        translate(-(world.cityW - w) / 2f, 0f)
+    }) {
+        drawCity(world, gy)
+    }
+
+    drawContext.canvas.restore()
+}
+
+private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
+    val w = world.w
+    val h = world.h
     for (it in world.items) {
         when (it.kind) {
             0 -> { // tree
@@ -405,36 +651,87 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
                     }
                 }
             }
-            else -> { // building, floor by floor
+            2 -> { // building, half-floor panel by panel
                 val floorH = it.height / it.floors
-                val bh = floorH * it.built
-                if (bh > 0f) {
-                    drawRect(SIL, topLeft = Offset(it.x, gy - bh), size = Size(it.width, bh + 2f))
-                    val cols = 3
-                    val ww = it.width / (cols * 2 + 1)
-                    for (f in 0 until it.built) {
-                        for (c in 0 until cols) {
-                            if ((it.seed + f * 7 + c * 13) % 3 == 0) continue
-                            drawRect(
-                                WINDOW.copy(alpha = 0.75f),
-                                topLeft = Offset(it.x + ww * (1 + c * 2), gy - floorH * (f + 1) + floorH * 0.3f),
-                                size = Size(ww, floorH * 0.4f),
-                            )
-                        }
+                val full = it.built / 2
+                val half = it.built % 2
+                val bh = floorH * full
+                if (bh > 0f) drawRect(SIL, topLeft = Offset(it.x, gy - bh), size = Size(it.width, bh + 2f))
+                if (half == 1) {
+                    drawRect(SIL, topLeft = Offset(it.x, gy - bh - floorH), size = Size(it.width / 2f, floorH + 1f))
+                }
+                val cols = 3
+                val ww = it.width / (cols * 2 + 1)
+                for (f in 0 until full) {
+                    for (c in 0 until cols) {
+                        if ((it.seed + f * 7 + c * 13) % 3 == 0) continue
+                        drawRect(
+                            WINDOW.copy(alpha = 0.75f),
+                            topLeft = Offset(it.x + ww * (1 + c * 2), gy - floorH * (f + 1) + floorH * 0.3f),
+                            size = Size(ww, floorH * 0.4f),
+                        )
                     }
+                }
+            }
+            else -> { // hand-built stone tower with a little lantern on top
+                val sh = world.stoneH
+                for (i in 0 until it.built) {
+                    val off = if (i % 2 == 0) 0f else it.width * 0.06f
+                    drawRect(SIL, topLeft = Offset(it.x + off, gy - sh * (i + 1)), size = Size(it.width * 0.94f, sh * 0.9f))
+                }
+                if (it.built >= it.target) {
+                    drawCircle(WINDOW.copy(alpha = 0.35f), radius = it.width * 0.9f, center = Offset(it.x + it.width / 2f, gy - sh * it.built - it.width * 0.3f))
+                    drawCircle(WINDOW, radius = it.width * 0.18f, center = Offset(it.x + it.width / 2f, gy - sh * it.built - it.width * 0.3f))
                 }
             }
         }
     }
 
+    // stone pile for the tower builders
+    world.tower?.let { tj ->
+        val left = tj.item.target - tj.item.built
+        val sh = world.stoneH
+        val sw = tj.item.width * 0.7f
+        var i = 0
+        var row = 0
+        while (i < left) {
+            val inRow = max(1, 3 - row)
+            for (j in 0 until inRow) {
+                if (i >= left) break
+                drawRect(SIL, topLeft = Offset(tj.pileX - sw * inRow / 2f + j * sw, gy - sh * (row + 1)), size = Size(sw * 0.9f, sh * 0.85f))
+                i++
+            }
+            row++
+        }
+    }
+
+    // delivery truck
+    world.truck?.let { t ->
+        val len = (world.crane?.target?.width ?: w * 0.13f) * 1.1f
+        val th = len * 0.35f
+        val back = t.x - len / 2f
+        val cabRight = t.dir > 0
+        val cabW = len * 0.28f
+        val cabX = if (cabRight) back + len - cabW else back
+        drawRect(SIL, topLeft = Offset(back, gy - th * 0.55f), size = Size(len, th * 0.3f))
+        drawRect(SIL, topLeft = Offset(cabX, gy - th), size = Size(cabW, th * 0.75f))
+        drawRect(WINDOW.copy(alpha = 0.6f), topLeft = Offset(cabX + cabW * 0.25f, gy - th * 0.9f), size = Size(cabW * 0.5f, th * 0.25f))
+        val bedX = if (cabRight) back else back + cabW
+        val bedW = len - cabW
+        val pw = bedW / 3.2f
+        for (i in 0 until t.load) {
+            drawRect(SIL, topLeft = Offset(bedX + pw * 0.1f + i * pw * 1.05f, gy - th * 0.55f - th * 0.35f), size = Size(pw, th * 0.33f))
+        }
+        drawCircle(SIL, radius = th * 0.17f, center = Offset(back + len * 0.18f, gy - th * 0.12f))
+        drawCircle(SIL, radius = th * 0.17f, center = Offset(back + len * 0.82f, gy - th * 0.12f))
+    }
+
     // the crane
     world.crane?.let { c ->
         val target = c.target
-        val maxTop = gy - target.height - h * 0.08f
-        val mastTop = min(gy - h * 0.45f, maxTop)
+        val mastTop = min(gy - h * 0.45f, gy - target.height - h * 0.08f)
         val mastW = max(4f, w * 0.018f)
         val lw = max(2f, w * 0.004f)
-        // mast with lattice
         drawRect(SIL, topLeft = Offset(c.x - mastW / 2f, mastTop), size = Size(lw, gy - mastTop))
         drawRect(SIL, topLeft = Offset(c.x + mastW / 2f - lw, mastTop), size = Size(lw, gy - mastTop))
         var y = gy
@@ -445,21 +742,42 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
             y = ny
             left = !left
         }
-        // jib towards the building, short counter-jib behind
         val toward = if (target.x + target.width / 2f < c.x) -1f else 1f
-        val tipX = target.x + target.width / 2f + toward * target.width * 0.3f
-        drawLine(SIL, Offset(c.x - toward * w * 0.06f, mastTop), Offset(tipX, mastTop), lw * 1.8f)
+        val truckX = world.truck?.parkX ?: (target.x + target.width / 2f)
+        val farX = if (toward < 0) min(target.x, truckX - target.width * 0.6f) else max(target.x + target.width, truckX + target.width * 0.6f)
+        drawLine(SIL, Offset(c.x - toward * w * 0.06f, mastTop), Offset(farX, mastTop), lw * 1.8f)
         drawRect(SIL, topLeft = Offset(c.x - toward * w * 0.06f - mastW * 0.6f, mastTop), size = Size(mastW * 1.2f, mastW * 1.2f))
-        drawLine(SIL, Offset(c.x, mastTop - mastW * 2f), Offset(tipX, mastTop), lw)
+        drawLine(SIL, Offset(c.x, mastTop - mastW * 2f), Offset(farX, mastTop), lw)
         drawLine(SIL, Offset(c.x, mastTop - mastW * 2f), Offset(c.x - toward * w * 0.06f, mastTop), lw)
-        // cable + hanging floor block, lowered onto the building
+
         if (c.state == 1) {
-            val hookX = target.x + target.width / 2f
+            // hook path: down to the truck, lift, slide across, lower onto the building
             val floorH = target.height / target.floors
-            val roofY = gy - floorH * target.built
-            val blockBottom = mastTop + mastW * 2f + (roofY - mastTop - mastW * 2f) * c.hookT
-            drawLine(SIL, Offset(hookX, mastTop), Offset(hookX, blockBottom - floorH), lw * 0.8f)
-            drawRect(SIL, topLeft = Offset(target.x, blockBottom - floorH), size = Size(target.width, floorH))
+            val panelW = target.width / 2f
+            val t = c.hookT
+            val topY = mastTop + mastW * 2f
+            val tr = world.truck
+            val bedY = gy - (tr?.let { (target.width * 1.1f) * 0.35f * 0.55f } ?: 0f) - floorH * 0.2f
+            val full = target.built / 2
+            val roofY = gy - floorH * full
+            val placeX = target.x + (if (target.built % 2 == 0) panelW / 2f else panelW * 1.5f)
+            val pickX = tr?.x ?: placeX
+            val hx: Float
+            val hy: Float
+            when {
+                t < 0.25f -> { hx = pickX; hy = topY + (bedY - topY) * (t / 0.25f) }
+                t < 0.5f -> { hx = pickX; hy = bedY + (topY - bedY) * ((t - 0.25f) / 0.25f) }
+                t < 0.75f -> { hx = pickX + (placeX - pickX) * ((t - 0.5f) / 0.25f); hy = topY }
+                else -> { hx = placeX; hy = topY + (roofY - topY) * ((t - 0.75f) / 0.25f) }
+            }
+            val cableEnd = if (c.carrying) hy - floorH else hy
+            drawLine(SIL, Offset(hx, mastTop), Offset(hx, cableEnd), lw * 0.8f)
+            drawRect(SIL, topLeft = Offset(hx - mastW * 0.4f, mastTop - lw), size = Size(mastW * 0.8f, lw * 3f))
+            if (c.carrying) {
+                drawRect(SIL, topLeft = Offset(hx - panelW / 2f, hy - floorH), size = Size(panelW, floorH))
+            } else {
+                drawCircle(SIL, radius = lw * 2f, center = Offset(hx, hy))
+            }
         }
     }
 
@@ -467,18 +785,29 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
     val wh = h * 0.045f
     val lw = max(2f, wh * 0.09f)
     for (k in world.workers) {
-        val feet = gy
+        val feet = gy - k.lift
         val hip = feet - wh * 0.45f
         val neck = feet - wh * 0.8f
-        val swing = sin(k.step) * wh * 0.15f
+        val swing = if (k.lift > 0f) wh * 0.08f else sin(k.step) * wh * 0.15f
         drawLine(SIL, Offset(k.x, hip), Offset(k.x + swing, feet), lw)
         drawLine(SIL, Offset(k.x, hip), Offset(k.x - swing, feet), lw)
         drawLine(SIL, Offset(k.x, hip), Offset(k.x, neck), lw * 1.4f)
-        drawLine(SIL, Offset(k.x, neck + wh * 0.08f), Offset(k.x + k.dir * wh * 0.25f, hip - wh * 0.05f), lw)
+        when {
+            k.waving -> {
+                val wave = sin(k.step * 1.5f + world.presence) * wh * 0.15f
+                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.25f + wave, neck - wh * 0.3f), lw)
+                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x - wh * 0.25f - wave, neck - wh * 0.3f), lw)
+                k.step += 0.15f
+            }
+            k.carrying -> {
+                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x - wh * 0.12f, neck - wh * 0.32f), lw)
+                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.12f, neck - wh * 0.32f), lw)
+                drawRect(SIL, topLeft = Offset(k.x - wh * 0.2f, neck - wh * 0.5f), size = Size(wh * 0.4f, wh * 0.18f))
+            }
+            else -> drawLine(SIL, Offset(k.x, neck + wh * 0.08f), Offset(k.x + k.dir * wh * 0.25f, hip - wh * 0.05f), lw)
+        }
         drawCircle(SIL, radius = wh * 0.11f, center = Offset(k.x, neck - wh * 0.1f))
         drawCircle(WINDOW.copy(alpha = 0.9f), radius = wh * 0.12f, center = Offset(k.x, neck - wh * 0.16f))
         drawRect(WINDOW.copy(alpha = 0.9f), topLeft = Offset(k.x - wh * 0.16f, neck - wh * 0.17f), size = Size(wh * 0.32f, wh * 0.04f))
     }
-
-    drawContext.canvas.restore()
 }
