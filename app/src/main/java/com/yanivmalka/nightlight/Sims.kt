@@ -110,6 +110,8 @@ private val SHAPES: List<Array<FloatArray>> = listOf(
 )
 
 class LavaSim {
+    /** Touch feedback (vibration) for user actions. */
+    var listener: ((Haptic) -> Unit)? = null
     val blobs = ArrayList<Blob>()
     val bubbles = ArrayList<Particle>()
     val shapes = ArrayList<ShapeBlob>()
@@ -245,7 +247,13 @@ class LavaSim {
                 hit = b
             }
         }
-        if (hit != null && best < 0.9f) pop(hit) else splash(pos, 10, 0.25f)
+        if (hit != null && best < 0.9f) {
+            pop(hit)
+            listener?.invoke(Haptic.POP)
+        } else {
+            splash(pos, 10, 0.25f)
+            listener?.invoke(Haptic.SPLASH)
+        }
     }
 
     /** Double tap: a funny lava shape appears, floats a bit and dissolves. */
@@ -258,6 +266,7 @@ class LavaSim {
         val x = pos.x.coerceIn(scale, (w - scale).coerceAtLeast(scale))
         val y = pos.y.coerceIn(scale, (h - scale).coerceAtLeast(scale))
         shapes += ShapeBlob(SHAPES[idx], x, y, scale, rnd(-20f, 20f))
+        listener?.invoke(Haptic.CREATE)
         if (shapes.size > 4) shapes.removeAt(0)
     }
 
@@ -333,6 +342,7 @@ class LavaSim {
         b.spawned = true
         blobs += b
         held = b
+        listener?.invoke(Haptic.CREATE)
     }
 
     fun moveHold(pos: Offset) {
@@ -371,6 +381,7 @@ class Star(
 }
 
 class SparkleSim {
+    var listener: ((Haptic) -> Unit)? = null
     val stars = List(150) {
         Star(Random.nextFloat(), Random.nextFloat(), Random.nextFloat() * 6.283f, rnd(0.5f, 2.5f), rnd(1.5f, 5f), rnd(-30f, 30f))
     }
@@ -432,6 +443,7 @@ class SparkleSim {
                         s.alive = false
                         s.respawnIn = rnd(3f, 7f)
                         newBursts += Triple(Offset(s.x * w, s.y * h), s.hueShift, p.gen + 1)
+                        listener?.invoke(Haptic.SMALL)
                         p.gen = 0
                         break
                     }
@@ -448,7 +460,8 @@ class SparkleSim {
         s.y = y.coerceIn(0f, 1f)
     }
 
-    private fun popStarsNear(pos: Offset, radius: Float, gen: Int) {
+    private fun popStarsNear(pos: Offset, radius: Float, gen: Int): Int {
+        var popped = 0
         for (s in stars) {
             if (!s.alive) continue
             val sx = s.x * w
@@ -457,8 +470,10 @@ class SparkleSim {
                 s.alive = false
                 s.respawnIn = rnd(3f, 7f)
                 burst(Offset(sx, sy), 9, 0.22f, s.hueShift, gen)
+                popped++
             }
         }
+        return popped
     }
 
     private fun burst(pos: Offset, count: Int, power: Float, hue: Float, gen: Int = 0) {
@@ -477,16 +492,18 @@ class SparkleSim {
     fun tap(pos: Offset) {
         popStarsNear(pos, 90f * density, 1)
         burst(pos, 40, 0.7f, 0f, 1)
+        listener?.invoke(Haptic.POP)
     }
 
     /** Double tap: a big glitter bang that sets off a chain reaction. */
     fun bigBang(pos: Offset) {
         popStarsNear(pos, 160f * density, 2)
         burst(pos, 140, 1.3f, 0f, 1)
+        listener?.invoke(Haptic.BANG)
     }
 
     fun drag(pos: Offset, delta: Offset) {
-        popStarsNear(pos, 34f * density, 1)
+        if (popStarsNear(pos, 34f * density, 1) > 0) listener?.invoke(Haptic.SMALL)
         if (Random.nextFloat() < 0.6f) {
             bits += Particle(
                 pos.x, pos.y, delta.x * rnd(3f, 8f) + rnd(-40f, 40f), delta.y * rnd(3f, 8f) + rnd(-40f, 40f),
@@ -498,6 +515,7 @@ class SparkleSim {
     /** Long press: a glitter fountain under the finger. */
     fun startHold(pos: Offset) {
         holdPos = pos
+        listener?.invoke(Haptic.CREATE)
     }
 
     fun moveHold(pos: Offset) {

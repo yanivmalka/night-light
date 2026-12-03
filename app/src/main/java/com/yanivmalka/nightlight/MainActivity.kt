@@ -178,6 +178,15 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     val interactive = mode == Mode.LAVA || mode == Mode.SPARKLE
     val tapMemo = remember { TapMemo() }
 
+    // Vibration on touch (for kids who like to play before sleep)
+    var hapticsOn by remember { mutableStateOf(prefs.getBoolean("haptics", true)) }
+    var hapticStrength by remember { mutableFloatStateOf(prefs.getFloat("hapticStrength", 0.6f)) }
+    val haptics = remember { Haptics(context) }
+    haptics.enabled = hapticsOn
+    haptics.strength = hapticStrength
+    lavaSim.listener = haptics::play
+    sparkleSim.listener = haptics::play
+
     // Automatic color that wanders through a palette, guided by the music's mood
     var autoColor by remember { mutableStateOf(prefs.getBoolean("autoColor", false)) }
     var autoHue by remember { mutableFloatStateOf(color.toHsv()[0]) }
@@ -214,8 +223,10 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength) {
         prefs.edit()
+            .putBoolean("haptics", hapticsOn)
+            .putFloat("hapticStrength", hapticStrength)
             .putBoolean("autoColor", autoColor)
             .putBoolean("musicReact", musicReact)
             .putInt("mode", mode.ordinal)
@@ -590,6 +601,28 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         range = 2f..120f,
                         valueText = "${bpm.toInt()} לדקה",
                     ) { bpm = it }
+                }
+
+                if (interactive) {
+                    SectionTitle("רטט במגע")
+                    Row {
+                        Chip(if (hapticsOn) "📳 רטט: פועל" else "📳 רטט: כבוי", selected = hapticsOn) {
+                            hapticsOn = !hapticsOn
+                            if (hapticsOn) haptics.play(Haptic.POP)
+                        }
+                    }
+                    if (hapticsOn) {
+                        LabeledSlider(
+                            label = "עוצמת רטט",
+                            value = hapticStrength,
+                            range = 0.1f..1f,
+                            valueText = "${(hapticStrength * 100).toInt()}%",
+                        ) {
+                            hapticStrength = it
+                            haptics.strength = it
+                            haptics.play(Haptic.SMALL)
+                        }
+                    }
                 }
 
                 SectionTitle("כיבוי אוטומטי")
