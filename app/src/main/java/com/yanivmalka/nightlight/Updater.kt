@@ -17,6 +17,13 @@ import java.net.URL
 object Updater {
     private const val REPO = "yanivmalka/night-light"
 
+    /** Short status line shown in the menu, so we can see what the updater is doing. */
+    fun log(context: Context, msg: String) {
+        val t = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date())
+        context.getSharedPreferences("nightlight", Context.MODE_PRIVATE).edit()
+            .putString("updLog", "$t $msg").apply()
+    }
+
     /** Returns the newest published build number, or null on failure. Call off the main thread. */
     fun latestBuild(): Int? {
         val c = URL("https://github.com/$REPO/releases/latest").openConnection() as HttpURLConnection
@@ -84,6 +91,8 @@ object Updater {
  */
 object SilentInstaller {
     fun install(context: android.content.Context, file: java.io.File): Boolean {
+        context.getSharedPreferences("nightlight", android.content.Context.MODE_PRIVATE).edit()
+            .putString("updFile", file.absolutePath).apply()
         return try {
             val pi = context.packageManager.packageInstaller
             val params = android.content.pm.PackageInstaller.SessionParams(
@@ -106,8 +115,15 @@ object SilentInstaller {
                 )
                 session.commit(pending.intentSender)
             }
+            Updater.log(context, "מתקין עדכון…")
             true
         } catch (e: Exception) {
+            Updater.log(context, "התקנה שקטה נכשלה (${e.javaClass.simpleName}) — פותח מתקין רגיל")
+            // fall back to the regular installer screen
+            try {
+                Updater.install(context, file)
+            } catch (_: Exception) {
+            }
             false
         }
     }
@@ -117,14 +133,35 @@ object SilentInstaller {
 class InstallResultReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: android.content.Context, intent: Intent) {
         val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999)
-        if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            @Suppress("DEPRECATION")
-            val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
-            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try {
-                context.startActivity(confirm)
-            } catch (_: Exception) {
+        val msg = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
+        when (status) {
+            android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                Updater.log(context, "ממתין לאישור התקנה")
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    context.startActivity(confirm)
+                } catch (e: Exception) {
+                    Updater.log(context, "אנדרואיד חסם את מסך האישור — פותח מתקין רגיל")
+                    fallback(context)
+                }
             }
+            android.content.pm.PackageInstaller.STATUS_SUCCESS -> Updater.log(context, "עודכן בהצלחה")
+            else -> {
+                Updater.log(context, "התקנה נכשלה ($status) $msg".take(120))
+                fallback(context)
+            }
+        }
+    }
+
+    private fun fallback(context: android.content.Context) {
+        val path = context.getSharedPreferences("nightlight", android.content.Context.MODE_PRIVATE)
+            .getString("updFile", null) ?: return
+        val f = java.io.File(path)
+        if (f.exists()) try {
+            Updater.install(context, f)
+        } catch (_: Exception) {
         }
     }
 }

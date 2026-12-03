@@ -219,6 +219,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var zoomPivotWorld by remember { mutableStateOf(Offset.Zero) }
     // Flying out: city -> region -> planet -> other worlds (and diving into other cities)
     val cosmos = remember { Cosmos() }
+    var zoomOn by remember { mutableStateOf(prefs.getBoolean("zoomOn", false)) }
     var placeHue by remember { mutableFloatStateOf(0f) }
 
     // Vibration on touch (for kids who like to play before sleep)
@@ -265,6 +266,16 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
     BackHandler(enabled = !controlsVisible) { controlsVisible = true }
 
+    LaunchedEffect(zoomOn) {
+        if (!zoomOn) {
+            zoom = 1f
+            zoomTarget = 1f
+            zoomOffset = Offset.Zero
+            cosmos.alt = 0f
+            cosmos.autopilot = null
+        }
+    }
+
     // Shake the phone: lava, clouds and sparkles roll off the screen
     DisposableEffect(shakeOn) {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? android.hardware.SensorManager
@@ -301,24 +312,44 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         onDispose { sm?.unregisterListener(listener) }
     }
 
-    LaunchedEffect(Unit) {
-        delay(3_000)
+    var checkNonce by remember { mutableStateOf(0) }
+    var updLog by remember { mutableStateOf(prefs.getString("updLog", "") ?: "") }
+    LaunchedEffect(checkNonce) {
+        delay(if (checkNonce == 0) 3_000 else 0)
+        var attemptedAt = 0L
         while (isActive) {
+            Updater.log(context, "בודק עדכון…")
+            updLog = prefs.getString("updLog", "") ?: ""
             val n = withContext(Dispatchers.IO) { runCatching { Updater.latestBuild() }.getOrNull() }
-            if (n != null && n > BuildConfig.VERSION_CODE && n != updateBuild) {
-                val f = withContext(Dispatchers.IO) { runCatching { Updater.download(context, n) }.getOrNull() }
-                if (f != null) {
+            if (n == null) {
+                Updater.log(context, "לא הצלחתי לבדוק (אין רשת?)")
+            } else if (n <= BuildConfig.VERSION_CODE) {
+                Updater.log(context, "מעודכן — גרסה $n היא האחרונה")
+            } else {
+                val f = if (updateBuild == n) updateFile else withContext(Dispatchers.IO) {
+                    Updater.log(context, "מוריד גרסה $n…")
+                    runCatching { Updater.download(context, n) }.getOrNull()
+                }
+                if (f == null) {
+                    Updater.log(context, "הורדת גרסה $n נכשלה")
+                } else {
                     updateFile = f
                     updateBuild = n
-                    if (devUntil > System.currentTimeMillis()) {
-                        // development mode: install right away in the background
+                    val now = System.currentTimeMillis()
+                    // dev mode (or a manual check): install now; retry every 3 minutes if it didn't happen
+                    if ((devUntil > now || checkNonce > 0) && now - attemptedAt > 180_000L) {
+                        attemptedAt = now
                         autoPrompted = n
                         withContext(Dispatchers.IO) { SilentInstaller.install(context, f) }
+                    } else if (devUntil <= now) {
+                        Updater.log(context, "גרסה $n מוכנה להתקנה")
                     }
                 }
             }
+            updLog = prefs.getString("updLog", "") ?: ""
             if (devUntil <= System.currentTimeMillis()) break // outside dev mode: only at startup
             delay(60_000)
+            updLog = prefs.getString("updLog", "") ?: ""
         }
     }
     // Outside development mode: offer the install once per version, when the menu is open
@@ -341,9 +372,10 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var windDown by remember { mutableStateOf(prefs.getBoolean("windDown", true)) }
     var sleepStartAt by remember { mutableLongStateOf(0L) }
     var wind by remember { mutableFloatStateOf(0f) } // 0..1 how far into falling asleep
-    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil, goodWords) {
+    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil, goodWords, zoomOn) {
         prefs.edit()
             .putBoolean("goodWords", goodWords)
+            .putBoolean("zoomOn", zoomOn)
             .putBoolean("musicOn", musicOn).putFloat("musicVol", musicVol).putInt("instrument", instrument)
             .putBoolean("sfxOn", sfxOn).putFloat("sfxVol", sfxVol).putString("childName", childName)
             .putBoolean("windDown", windDown).putLong("devUntil", devUntil)
@@ -507,7 +539,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     )
                 }
                 // dream travel between cities and worlds
-                if (mode == Mode.LAVA) {
+                if (mode == Mode.LAVA && zoomOn) {
                     if (cosmos.step(rawDt, idle < 0.3f)) {
                         worldSim.newPlace()
                         placeHue = if (cosmos.current.seed == 1) 0f else cosmos.current.world.hue
@@ -522,7 +554,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(interactive, controlsVisible, drawMode) {
+            .pointerInput(interactive, controlsVisible, drawMode, zoomOn) {
                 val menuZone = 72.dp.toPx()
                 val doubleDist = 120.dp.toPx()
                 fun toWorld(pt: Offset): Offset = (pt - zoomOffset) / zoom
@@ -566,7 +598,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     val sw = size.width.toFloat()
                     val shh = size.height.toFloat()
                     // up in the sky (map / planets / space): taps pick a place, drags fly around
-                    if (lava && cosmos.alt > 0.3f && result != 3) {
+                    if (zoomOn && lava && cosmos.alt > 0.3f && result != 3) {
                         cosmos.touched()
                         if (result == 1) {
                             cosmos.tap(p0, sw, shh, 48.dp.toPx())
@@ -586,7 +618,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         return@awaitEachGesture
                     }
                     // tap in the city: zoom in a step, another step, then back out
-                    if (lava && result == 1 && worldOn && worldSim.presence > 0.3f && p0.y > shh * 0.6f) {
+                    if (zoomOn && lava && result == 1 && worldOn && worldSim.presence > 0.3f && p0.y > shh * 0.6f) {
                         zoomTarget = when {
                             zoomTarget < 1.5f -> 1.8f
                             zoomTarget < 2.5f -> 2.8f
@@ -602,6 +634,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 if (ev.changes.count { it.pressed } < 1) break
+                                if (!zoomOn) {
+                                    // zoom switched off: two fingers do nothing
+                                    ev.changes.forEach { it.consume() }
+                                    continue
+                                }
                                 val z = ev.calculateZoom()
                                 val pan = ev.calculatePan()
                                 val cen = ev.calculateCentroid(useCurrent = true)
@@ -678,7 +715,21 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 worldSim.touched()
                             }
                         }
-                        else -> {
+                        else -> if (drawMode) {
+                            // drawing slowly (finger held still first) still draws
+                            if (lava) lavaSim.startDraw(w0) else sparkleSim.drawAt(w0)
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                c.consume()
+                                val pos = toWorld(c.position)
+                                if (lava) lavaSim.moveDraw(pos) else sparkleSim.drawAt(pos)
+                                tapMemo.lastTouch = c.uptimeMillis
+                                worldSim.touched()
+                            }
+                            if (lava) lavaSim.endDraw()
+                        } else {
                             if (lava) lavaSim.startHold(w0) else sparkleSim.startHold(w0)
                             var prev = w0
                             var prevT = down.uptimeMillis
@@ -934,9 +985,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
                 if (mode == Mode.LAVA) {
                     SectionTitle("עולם")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Chip("🐋 צורות וחיות", selected = autoCreatures) { autoCreatures = !autoCreatures }
                         Chip("🏗 עולם חלומי", selected = worldOn) { worldOn = !worldOn }
+                        Chip(if (zoomOn) "🔍 זום: פועל" else "🔍 זום: כבוי", selected = zoomOn) { zoomOn = !zoomOn }
                     }
                     Text(
                         "צורות וחיות עוברות מעצמן, ונבנית עיר בחלום. נגיעה בעיר מתקרבת צעד אחרי צעד ואז יוצאת. צביטה החוצה עפה למעלה — שכונה, עיר, יבשת, כוכב ועולמות אחרים. נגיעה באור של עיר צוללת אליה; אם עוזבים, טייס אוטומטי נוחת בעיר קרובה.",
@@ -1102,6 +1157,20 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     ) {
                         devUntil = if (devMode) 1L else System.currentTimeMillis() + devWindowMs
                     }
+                }
+                Row(Modifier.padding(top = 8.dp)) {
+                    Chip("⬇ בדוק ועדכן עכשיו", selected = false) {
+                        checkNonce++
+                        updLog = "בודק…"
+                    }
+                }
+                if (updLog.isNotBlank()) {
+                    Text(
+                        "סטטוס: $updLog",
+                        color = Color(0xFFFFC46B),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
                 }
                 Text(
                     if (devMode) "בודק עדכון כל דקה ומתקין אוטומטית ברקע. גרסה ${BuildConfig.VERSION_CODE}."

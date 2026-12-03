@@ -259,6 +259,11 @@ class WorldSim {
 
     // searchlights from the city at night
     val beams = ArrayList<FloatArray>() // (x, phase, speed)
+    private var beamTimer = rr(50f, 90f)
+    private var beamLeft = 0f
+    /** 0..1 fade of the searchlights (they show up rarely and only for a short while). */
+    var beamFade = 0f
+        private set
     /** 0..1 position in the day; 0.25 = noon, 0.75 = midnight. */
     var dayPhase = 0.6f
         private set
@@ -401,9 +406,22 @@ class WorldSim {
             }
         }
         // searchlights: a few beams sweeping the night sky from the city
-        val wantBeams = if (presence > 0.3f && dayness < 0.45f) 3 else 0
-        while (beams.size < wantBeams) beams += floatArrayOf(w * rr(0.1f, 0.9f), rr(0f, 6.28f), rr(0.15f, 0.3f))
-        if (beams.size > wantBeams && Random.nextFloat() < dt) beams.removeAt(0)
+        if (beamLeft > 0f) {
+            beamLeft -= dt
+            beamFade = min(1f, beamFade + dt)
+        } else {
+            beamFade = max(0f, beamFade - dt * 0.7f)
+            if (beamFade <= 0f) beams.clear()
+            if (presence > 0.3f && dayness < 0.45f) {
+                beamTimer -= dt
+                if (beamTimer <= 0f) {
+                    beamTimer = rr(70f, 140f) // rarely
+                    beamLeft = rr(7f, 11f) // and only briefly
+                    beams.clear()
+                    repeat(Random.nextInt(1, 3)) { beams += floatArrayOf(w * rr(0.15f, 0.85f), rr(0f, 6.28f), rr(0.15f, 0.3f)) }
+                }
+            }
+        }
 
         val ci = clouds.iterator()
         while (ci.hasNext()) {
@@ -873,7 +891,7 @@ fun WorldSim.beamLight(x: Float, y: Float): Float {
         val diff = abs(a - ang)
         if (diff < 0.09f) best = max(best, 1f - diff / 0.09f)
     }
-    return best * presence
+    return best * presence * beamFade
 }
 
 private val SIL = Color(0xFF07060C)
@@ -904,7 +922,7 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
         drawPath(
             beam,
             Brush.linearGradient(
-                listOf(Color(0xFFFFF1C4).copy(alpha = 0.28f * world.presence), Color.Transparent),
+                listOf(Color(0xFFFFF1C4).copy(alpha = 0.28f * world.presence * world.beamFade), Color.Transparent),
                 start = Offset(b[0], world.groundY),
                 end = Offset(tipX, tipY),
             ),
