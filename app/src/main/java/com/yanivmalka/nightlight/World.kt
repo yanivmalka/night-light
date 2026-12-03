@@ -180,6 +180,11 @@ class Cloud(var x: Float, var y: Float, val size: Float, val kind: Int, val text
     var age = 0f
     var vx = 0f
     var vy = 0f
+    /** Seconds before this cloud starts to appear (words of a name appear one after another). */
+    var delay = 0f
+    /** Letters shown so far: names are written letter by letter. */
+    val shown: String
+        get() = if (kind != 2) text else text.take(((age - 1f) / 0.7f).toInt().coerceIn(1, text.length))
     val life = if (kind == 2) 28f else 24f
     val speed = rr(0.012f, 0.025f) * (if (Random.nextBoolean()) 1f else -1f)
     val puffs = Array(Random.nextInt(6, 10)) {
@@ -223,6 +228,37 @@ class WorldSim {
     val clouds = ArrayList<Cloud>()
     val flocks = ArrayList<Flock>()
     var childName = ""
+    /** Also write kind words in the sky ("לילה טוב", "חלומות מתוקים"...). */
+    var goodWords = false
+    private val kindWords = listOf("לילה טוב", "חלומות מתוקים", "אוהבים אותך", "שינה מתוקה", "מחר יום חדש", "לילה רגוע")
+
+    /** The words for the next sky message: the names, sometimes with a kind word. */
+    private fun nameWords(): List<String> {
+        val names = childName.split(',', '،', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        val out = ArrayList<String>()
+        if (goodWords && (names.isEmpty() || Random.nextFloat() < 0.6f)) out += kindWords.random().split(' ')
+        out += names.flatMap { it.split(' ').filter { p -> p.isNotBlank() } }
+        return out.take(6)
+    }
+
+    /** Writes words one after another, near each other but not in a straight line. */
+    private fun spawnWords(words: List<String>, m: Float) {
+        if (words.isEmpty()) return
+        val baseX = w * rr(0.3f, 0.7f)
+        val baseY = h * rr(0.18f, 0.3f)
+        var delay = 0f
+        words.forEachIndexed { i, word ->
+            val dx = (if (i % 2 == 0) -1f else 1f) * w * rr(0.05f, 0.18f) * (if (i == 0) 0f else 1f)
+            val dy = i * h * 0.075f + rr(-0.02f, 0.02f) * h
+            val c = Cloud(baseX + dx, baseY + dy, m * 0.17f, 2, word)
+            c.delay = delay
+            clouds += c
+            delay += 0.9f + word.length * 0.7f
+        }
+    }
+
+    // searchlights from the city at night
+    val beams = ArrayList<FloatArray>() // (x, phase, speed)
     /** 0..1 position in the day; 0.25 = noon, 0.75 = midnight. */
     var dayPhase = 0.6f
         private set
@@ -315,7 +351,7 @@ class WorldSim {
                 it.fruitTimer -= dt
                 if (it.fruitTimer <= 0f) {
                     it.fruits++
-                    it.fruitTimer = rr(4f, 9f)
+                    it.fruitTimer = rr(2f, 4f)
                 }
             }
             when (it.kind) {
@@ -351,11 +387,11 @@ class WorldSim {
                 faceTimer = rr(35f, 60f)
                 clouds += Cloud(w * rr(0.25f, 0.75f), h * rr(0.15f, 0.4f), m * 0.16f, 1)
             }
-            if (childName.isNotBlank()) {
+            if (childName.isNotBlank() || goodWords) {
                 nameTimer -= dt
                 if (nameTimer <= 0f) {
                     nameTimer = rr(45f, 75f)
-                    if (clouds.none { it.kind == 2 }) clouds += Cloud(w * 0.5f, h * rr(0.2f, 0.35f), m * 0.2f, 2, childName.trim())
+                    if (clouds.none { it.kind == 2 }) spawnWords(nameWords(), m)
                 }
             }
             flockTimer -= dt
@@ -364,9 +400,18 @@ class WorldSim {
                 if (flocks.isEmpty()) flocks += Flock(Random.nextBoolean(), Random.nextInt(5, 10))
             }
         }
+        // searchlights: a few beams sweeping the night sky from the city
+        val wantBeams = if (presence > 0.3f && dayness < 0.45f) 3 else 0
+        while (beams.size < wantBeams) beams += floatArrayOf(w * rr(0.1f, 0.9f), rr(0f, 6.28f), rr(0.15f, 0.3f))
+        if (beams.size > wantBeams && Random.nextFloat() < dt) beams.removeAt(0)
+
         val ci = clouds.iterator()
         while (ci.hasNext()) {
             val c = ci.next()
+            if (c.delay > 0f) {
+                c.delay -= dt
+                continue
+            }
             c.age += dt
             c.x += c.speed * w * dt + c.vx * dt
             c.y += c.vy * dt
@@ -460,14 +505,15 @@ class WorldSim {
     private fun stepPickers(dt: Float) {
         pickerCooldown -= dt
         if (pickerCooldown > 0f) return
-        pickerCooldown = rr(6f, 12f)
-        val tree = items.filter { it.kind == 0 && it.fruits >= 3 && !it.pickerComing }.randomOrNull() ?: return
+        pickerCooldown = rr(4f, 8f)
+        if (workers.count { it.picker } >= 3) return
+        val tree = items.filter { it.kind == 0 && it.fruits >= 2 && !it.pickerComing }.randomOrNull() ?: return
         tree.pickerComing = true
-        val fromLeft = Random.nextBoolean()
+        val fromLeft = tree.x + tree.width / 2f < cityW / 2f // come from the nearest side
         val k = Worker(
             if (fromLeft) -cityW * 0.05f else cityW * 1.05f,
             if (fromLeft) 1f else -1f,
-            cityW * rr(0.025f, 0.04f),
+            cityW * rr(0.06f, 0.08f),
             tree.x,
             tree.x + tree.width,
         )
@@ -800,7 +846,7 @@ class WorldSim {
                 }
                 tower = tj
             }
-            r < 0.8f -> {
+            r < 0.85f -> {
                 val size = h * rr(0.1f, 0.18f)
                 val x = freeX(size * 0.6f) ?: return makeRoom()
                 items += WorldItem(0, x, size * 0.6f, size, 0)
@@ -814,6 +860,22 @@ class WorldSim {
     }
 }
 
+/** How strongly a searchlight shines on the point (x, y), 0..1. */
+fun WorldSim.beamLight(x: Float, y: Float): Float {
+    var best = 0f
+    val t = dayPhase * 150f
+    for (b in beams) {
+        val ang = sin(t * b[2] + b[1]) * 0.55f
+        val dx = x - b[0]
+        val dy = groundY - y
+        if (dy <= 0f) continue
+        val a = kotlin.math.atan2(dx, dy)
+        val diff = abs(a - ang)
+        if (diff < 0.09f) best = max(best, 1f - diff / 0.09f)
+    }
+    return best * presence
+}
+
 private val SIL = Color(0xFF07060C)
 private val WINDOW = Color(0xFFFFD27A)
 
@@ -823,7 +885,33 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
     val h = size.height
     val gy = world.groundY
 
-    // creatures (dark silhouettes against the glowing lava)
+    // searchlight beams sweeping up from the city
+    val tBeam = world.dayPhase * 150f
+    for (b in world.beams) {
+        val ang = sin(tBeam * b[2] + b[1]) * 0.55f
+        val len = h * 1.2f
+        val tipX = b[0] + kotlin.math.sin(ang) * len
+        val tipY = world.groundY - kotlin.math.cos(ang) * len
+        val spread = len * 0.09f
+        val nx = kotlin.math.cos(ang) * spread
+        val ny = kotlin.math.sin(ang) * spread
+        val beam = Path().apply {
+            moveTo(b[0], world.groundY)
+            lineTo(tipX - nx, tipY - ny)
+            lineTo(tipX + nx, tipY + ny)
+            close()
+        }
+        drawPath(
+            beam,
+            Brush.linearGradient(
+                listOf(Color(0xFFFFF1C4).copy(alpha = 0.28f * world.presence), Color.Transparent),
+                start = Offset(b[0], world.groundY),
+                end = Offset(tipX, tipY),
+            ),
+        )
+    }
+
+    // creatures (dark silhouettes against the glowing lava; a searchlight paints them in color)
     for (s in world.swimmers) {
         val bobY = sin(s.x / (w * 0.08f) + s.bob) * s.scale * 0.08f
         for (pt in s.t.parts) {
@@ -841,6 +929,14 @@ fun DrawScope.drawWorld(world: WorldSim, glow: Color, clarity: Float) {
                 drawCircle(Color.White.copy(alpha = 0.9f * s.glowAlpha), radius = r * 0.6f * s.glowScale, center = Offset(cx, cy))
             } else {
                 drawCircle(SIL.copy(alpha = 0.78f), radius = r, center = Offset(cx, cy))
+                val lit = world.beamLight(cx, cy)
+                if (lit > 0.02f) {
+                    val tint = Color.hsv(wrapHue(s.bob * 57f), 0.45f, 1f)
+                    drawCircle(tint.copy(alpha = 0.6f * lit), radius = r, center = Offset(cx, cy))
+                    // a little texture: spots that only show in the light
+                    drawCircle(Color.White.copy(alpha = 0.35f * lit), radius = r * 0.25f, center = Offset(cx - r * 0.3f, cy - r * 0.2f))
+                    drawCircle(Color.White.copy(alpha = 0.25f * lit), radius = r * 0.15f, center = Offset(cx + r * 0.35f, cy + r * 0.15f))
+                }
             }
         }
     }
@@ -1168,12 +1264,19 @@ fun DrawScope.drawSky(world: WorldSim, alpha: Float) {
 /** Clouds: soft puffs, happy faces, and the child's name. */
 fun DrawScope.drawClouds(world: WorldSim) {
     val d = world.dayness
-    val base = Color(
+    val baseC = Color(
         0.72f + 0.28f * d,
         0.74f + 0.26f * d,
         0.86f + 0.14f * d,
     )
     for (c in world.clouds) {
+        if (c.delay > 0f) continue
+        val lit = world.beamLight(c.x, c.y)
+        val base = if (lit > 0.02f) Color(
+            baseC.red + (1f - baseC.red) * lit * 0.4f,
+            baseC.green + (0.85f - baseC.green) * lit * 0.4f,
+            baseC.blue + (0.55f - baseC.blue) * lit * 0.4f,
+        ) else baseC
         val form = (c.age / 4f).coerceIn(0f, 1f)
         val out = ((c.life - c.age) / 5f).coerceIn(0f, 1f)
         val a = form * out
@@ -1184,15 +1287,15 @@ fun DrawScope.drawClouds(world: WorldSim) {
                 isAntiAlias = true
                 textAlign = android.graphics.Paint.Align.CENTER
                 typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                textSize = (size.width * 0.8f / (c.text.length.coerceAtLeast(2) * 0.75f)).coerceAtMost(size.height * 0.16f)
+                textSize = (size.width * 0.6f / (c.text.length.coerceAtLeast(3) * 0.75f)).coerceAtMost(size.height * 0.12f)
                 color = android.graphics.Color.argb((a * 150).toInt(), (base.red * 255).toInt(), (base.green * 255).toInt(), (base.blue * 255).toInt())
                 maskFilter = android.graphics.BlurMaskFilter(textSize * 0.18f * spread, android.graphics.BlurMaskFilter.Blur.NORMAL)
             }
             val nc = drawContext.canvas.nativeCanvas
-            nc.drawText(c.text, c.x, c.y, paint)
+            nc.drawText(c.shown, c.x, c.y, paint)
             paint.maskFilter = android.graphics.BlurMaskFilter(paint.textSize * 0.05f * spread, android.graphics.BlurMaskFilter.Blur.NORMAL)
             paint.alpha = (a * 220).toInt()
-            nc.drawText(c.text, c.x, c.y, paint)
+            nc.drawText(c.shown, c.x, c.y, paint)
             continue
         }
         for (pf in c.puffs) {

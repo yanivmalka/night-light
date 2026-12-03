@@ -337,11 +337,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var sfxOn by remember { mutableStateOf(prefs.getBoolean("sfxOn", true)) }
     var sfxVol by remember { mutableFloatStateOf(prefs.getFloat("sfxVol", 0.5f)) }
     var childName by remember { mutableStateOf(prefs.getString("childName", "") ?: "") }
+    var goodWords by remember { mutableStateOf(prefs.getBoolean("goodWords", true)) }
     var windDown by remember { mutableStateOf(prefs.getBoolean("windDown", true)) }
     var sleepStartAt by remember { mutableLongStateOf(0L) }
     var wind by remember { mutableFloatStateOf(0f) } // 0..1 how far into falling asleep
-    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil) {
+    LaunchedEffect(musicOn, musicVol, instrument, sfxOn, sfxVol, childName, windDown, devUntil, goodWords) {
         prefs.edit()
+            .putBoolean("goodWords", goodWords)
             .putBoolean("musicOn", musicOn).putFloat("musicVol", musicVol).putInt("instrument", instrument)
             .putBoolean("sfxOn", sfxOn).putFloat("sfxVol", sfxVol).putString("childName", childName)
             .putBoolean("windDown", windDown).putLong("devUntil", devUntil)
@@ -353,6 +355,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     SoundEngine.sfxOn = sfxOn
     SoundEngine.sfxVol = sfxVol
     worldSim.childName = childName
+    worldSim.goodWords = goodWords
 
     // Save settings
     LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawControl, autoCreatures, worldOn, shakeOn) {
@@ -1045,15 +1048,24 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     SectionTitle("שם בעננים")
                     OutlinedTextField(
                         value = childName,
-                        onValueChange = { childName = it.take(14) },
+                        onValueChange = { childName = it.take(40) },
                         singleLine = true,
-                        placeholder = { Text("שם הילד/ה — יופיע בעננים", color = Color(0x88FFFFFF)) },
+                        placeholder = { Text("שם הילד/ה (כמה שמות — עם פסיק)", color = Color(0x88FFFFFF)) },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = Color.White,
                             unfocusedTextColor = Color.White,
                             focusedBorderColor = Color(0xFFFFC46B),
                         ),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(Modifier.padding(top = 8.dp)) {
+                        Chip("💬 מילים טובות בשמיים", selected = goodWords) { goodWords = !goodWords }
+                    }
+                    Text(
+                        "השמות נכתבים בעננים אות אחרי אות ומילה אחרי מילה. מילים טובות: לילה טוב, חלומות מתוקים...",
+                        color = Color(0x99FFFFFF),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 6.dp),
                     )
                 }
 
