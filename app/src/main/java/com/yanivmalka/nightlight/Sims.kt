@@ -282,7 +282,7 @@ class LavaSim {
     }
 
     /** Double tap: a funny lava shape appears, floats a bit and dissolves. */
-    fun spawnShape(pos: Offset) {
+    fun spawnShape(pos: Offset, haptic: Boolean = true) {
         if (w <= 0f) return
         var idx = Random.nextInt(SHAPES.size)
         if (idx == lastShape) idx = (idx + 1) % SHAPES.size
@@ -291,7 +291,7 @@ class LavaSim {
         val x = pos.x.coerceIn(scale, (w - scale).coerceAtLeast(scale))
         val y = pos.y.coerceIn(scale, (h - scale).coerceAtLeast(scale))
         shapes += ShapeBlob(SHAPES[idx], x, y, scale, rnd(-20f, 20f))
-        listener?.invoke(Haptic.CREATE)
+        if (haptic) listener?.invoke(Haptic.CREATE)
         if (shapes.size > 4) shapes.removeAt(0)
     }
 

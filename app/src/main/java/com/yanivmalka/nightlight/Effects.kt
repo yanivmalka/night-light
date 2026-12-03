@@ -50,10 +50,26 @@ fun DrawScope.drawRainbow(t: Float, bpm: Float, hueOffset: Float) {
     drawRect(Brush.verticalGradient(listOf(c1, c2)))
 }
 
-fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
+/**
+ * [world] is the dream world in the background; [dream] 0..1 is how deep you've zoomed into it
+ * (the lava dims and a night sky appears).
+ */
+fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim? = null, dream: Float = 0f) {
     val hsv = base.toHsv()
     drawRect(Color.hsv(hsv[0], hsv[1], 0.25f))
     val sat = hsv[1].coerceIn(0.55f, 1f)
+    if (dream > 0.01f) {
+        drawRect(
+            Brush.verticalGradient(
+                listOf(
+                    Color(0xFF0B1030).copy(alpha = dream),
+                    Color(0xFF2A1B4A).copy(alpha = dream),
+                    Color.hsv(hsv[0], sat, 0.6f).copy(alpha = dream),
+                )
+            )
+        )
+    }
+    val blobAlpha = 1f - 0.6f * dream
     for (b in sim.blobs) {
         if (!b.alive) continue
         val r = b.r * b.grow * (1f + 0.12f * pulse)
@@ -62,7 +78,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
         val center = Offset(b.x, b.y)
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(c, c.copy(alpha = 0.6f), c.copy(alpha = 0f)),
+                colors = listOf(c.copy(alpha = blobAlpha), c.copy(alpha = 0.6f * blobAlpha), c.copy(alpha = 0f)),
                 center = center,
                 radius = r,
             ),
@@ -70,6 +86,7 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
             center = center,
         )
     }
+    if (world != null) drawWorld(world, Color.hsv(wrapHue(hsv[0] + 180f), 0.5f, 1f), dream)
     // Funny shapes (double tap): soft lava clouds that form, float and dissolve
     for (sh in sim.shapes) {
         val form = (sh.age / sh.formTime).coerceIn(0f, 1f)

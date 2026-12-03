@@ -19,6 +19,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
@@ -63,6 +66,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -135,6 +139,7 @@ private val vividPalette = listOf(
 private class TapMemo {
     var at = 0L
     var pos = Offset.Zero
+    var lastTouch = 0L
 }
 
 @Composable
@@ -181,6 +186,14 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     val interactive = mode == Mode.LAVA || mode == Mode.SPARKLE
     val tapMemo = remember { TapMemo() }
 
+    // Background dream world + creatures + funny shapes appearing by themselves
+    val worldSim = remember { WorldSim() }
+    var autoCreatures by remember { mutableStateOf(prefs.getBoolean("creatures", true)) }
+    var worldOn by remember { mutableStateOf(prefs.getBoolean("world", true)) }
+    // Pinch zoom ("diving in"): screen = world * zoom + zoomOffset
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var zoomOffset by remember { mutableStateOf(Offset.Zero) }
+
     // Vibration on touch (for kids who like to play before sleep)
     var hapticsOn by remember { mutableStateOf(prefs.getBoolean("haptics", true)) }
     var hapticStrength by remember { mutableFloatStateOf(prefs.getFloat("hapticStrength", 0.6f)) }
@@ -226,11 +239,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact, autoColor, hapticsOn, hapticStrength, blowOn, drawMode, autoCreatures, worldOn) {
         prefs.edit()
             .putBoolean("haptics", hapticsOn)
             .putBoolean("blow", blowOn)
             .putBoolean("drawMode", drawMode)
+            .putBoolean("creatures", autoCreatures)
+            .putBoolean("world", worldOn)
             .putFloat("hapticStrength", hapticStrength)
             .putBoolean("autoColor", autoColor)
             .putBoolean("musicReact", musicReact)
@@ -282,6 +297,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         var beatCooldown = 0f
         var prevBass = 0f
         var autoTimer = 0f
+        var shapeTimer = 12f
         var autoTargetHue = autoHue
         var autoTargetSat = autoSat
         while (isActive) {
@@ -320,6 +336,17 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     Mode.LAVA -> {
                         if (blowOn && hasMic) lavaSim.blow(blowLevel, dt)
                         lavaSim.step(dt, speed, musicLevel)
+                        worldSim.step(dt, autoCreatures, worldOn)
+                        if (autoCreatures && lavaSim.w > 0f) {
+                            shapeTimer -= dt
+                            if (shapeTimer <= 0f) {
+                                shapeTimer = 18f + Random.nextFloat() * 20f
+                                lavaSim.spawnShape(
+                                    Offset(lavaSim.w * (0.2f + 0.6f * Random.nextFloat()), lavaSim.h * (0.2f + 0.5f * Random.nextFloat())),
+                                    haptic = false,
+                                )
+                            }
+                        }
                     }
                     Mode.SPARKLE -> {
                         if (blowOn && hasMic) sparkleSim.blow(blowLevel, dt)
@@ -333,6 +360,14 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     else -> {}
                 }
                 prevBass = bass
+                // the dream ends: zoom slowly drifts back out after a while without touching
+                val idle = (android.os.SystemClock.uptimeMillis() - tapMemo.lastTouch) / 1000f
+                if (zoom > 1f && idle > 25f) {
+                    val nz = 1f + (zoom - 1f) * exp(-dt * 0.3f)
+                    zoomOffset = zoomOffset * ((nz - 1f) / (zoom - 1f).coerceAtLeast(0.0001f))
+                    zoom = if (nz < 1.001f) 1f else nz
+                    if (zoom == 1f) zoomOffset = Offset.Zero
+                }
                 frame = now
             }
         }
@@ -345,6 +380,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             .pointerInput(interactive, controlsVisible) {
                 val menuZone = 72.dp.toPx()
                 val doubleDist = 120.dp.toPx()
+                fun toWorld(pt: Offset): Offset = (pt - zoomOffset) / zoom
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val p0 = down.position
@@ -354,12 +390,18 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         if (waitForUpOrCancellation() != null) controlsVisible = !controlsVisible
                         return@awaitEachGesture
                     }
-                    // Interactive modes: tap = pop, double tap = surprise, drag = push, long press = create
-                    var result = 0 // 0 long press, 1 tap, 2 drag
+                    tapMemo.lastTouch = down.uptimeMillis
+                    worldSim.touched()
+                    // tap = pop, double tap = surprise, drag = push/draw, long press = create, two fingers = zoom
+                    var result = 0 // 0 long press, 1 tap, 2 drag, 3 pinch
                     var last = p0
                     withTimeoutOrNull(450L) {
                         while (true) {
                             val ev = awaitPointerEvent()
+                            if (ev.changes.count { it.pressed } >= 2) {
+                                result = 3
+                                break
+                            }
                             val c = ev.changes.firstOrNull { it.id == down.id }
                             if (c == null || !c.pressed) {
                                 result = 1
@@ -373,35 +415,60 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         }
                     }
                     val lava = mode == Mode.LAVA
+                    val w0 = toWorld(p0)
                     when (result) {
+                        3 -> {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                if (ev.changes.count { it.pressed } < 1) break
+                                val z = ev.calculateZoom()
+                                val pan = ev.calculatePan()
+                                val cen = ev.calculateCentroid(useCurrent = true)
+                                if (cen != Offset.Unspecified) {
+                                    val nz = (zoom * z).coerceIn(1f, 4f)
+                                    var off = cen - (cen - zoomOffset) * (nz / zoom) + pan
+                                    off = Offset(
+                                        off.x.coerceIn(size.width * (1f - nz), 0f),
+                                        off.y.coerceIn(size.height * (1f - nz), 0f),
+                                    )
+                                    zoom = nz
+                                    zoomOffset = if (nz == 1f) Offset.Zero else off
+                                }
+                                ev.changes.forEach { it.consume() }
+                                tapMemo.lastTouch = android.os.SystemClock.uptimeMillis()
+                                worldSim.touched()
+                            }
+                        }
                         1 -> {
                             val now = down.uptimeMillis
                             val isDouble = now - tapMemo.at < 350L && (p0 - tapMemo.pos).getDistance() < doubleDist
                             if (isDouble) {
                                 tapMemo.at = 0L
-                                if (lava) lavaSim.spawnShape(p0) else sparkleSim.bigBang(p0)
+                                if (lava) lavaSim.spawnShape(w0) else sparkleSim.bigBang(w0)
                             } else {
                                 tapMemo.at = now
                                 tapMemo.pos = p0
-                                if (lava) lavaSim.tap(p0) else sparkleSim.tap(p0)
+                                if (lava) lavaSim.tap(w0) else sparkleSim.tap(w0)
                             }
                         }
                         2 -> if (drawMode) {
                             // Drawing: lava line becomes a cloud; sparkles leave a glitter line
-                            if (lava) lavaSim.startDraw(p0) else sparkleSim.drawAt(p0)
-                            var pos = last
+                            if (lava) lavaSim.startDraw(w0) else sparkleSim.drawAt(w0)
+                            var pos = toWorld(last)
                             while (true) {
                                 if (lava) lavaSim.moveDraw(pos) else sparkleSim.drawAt(pos)
                                 val ev = awaitPointerEvent()
                                 val c = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!c.pressed) break
                                 c.consume()
-                                pos = c.position
+                                pos = toWorld(c.position)
+                                tapMemo.lastTouch = c.uptimeMillis
+                                worldSim.touched()
                             }
                             if (lava) lavaSim.endDraw()
                         } else {
-                            var prev = p0
-                            var pos = last
+                            var prev = w0
+                            var pos = toWorld(last)
                             while (true) {
                                 val d: Offset = pos - prev
                                 if (lava) lavaSim.drag(pos, d) else sparkleSim.drag(pos, d)
@@ -410,12 +477,14 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 val c = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!c.pressed) break
                                 c.consume()
-                                pos = c.position
+                                pos = toWorld(c.position)
+                                tapMemo.lastTouch = c.uptimeMillis
+                                worldSim.touched()
                             }
                         }
                         else -> {
-                            if (lava) lavaSim.startHold(p0) else sparkleSim.startHold(p0)
-                            var prev = p0
+                            if (lava) lavaSim.startHold(w0) else sparkleSim.startHold(w0)
+                            var prev = w0
                             var prevT = down.uptimeMillis
                             var vx = 0f
                             var vy = 0f
@@ -424,12 +493,14 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 val c = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!c.pressed) break
                                 c.consume()
+                                val cp = toWorld(c.position)
                                 val dtMs = (c.uptimeMillis - prevT).coerceAtLeast(1L)
-                                vx = (c.position.x - prev.x) * 1000f / dtMs
-                                vy = (c.position.y - prev.y) * 1000f / dtMs
-                                prev = c.position
+                                vx = (cp.x - prev.x) * 1000f / dtMs
+                                vy = (cp.y - prev.y) * 1000f / dtMs
+                                prev = cp
                                 prevT = c.uptimeMillis
-                                if (lava) lavaSim.moveHold(c.position) else sparkleSim.moveHold(c.position)
+                                tapMemo.lastTouch = c.uptimeMillis
+                                if (lava) lavaSim.moveHold(cp) else sparkleSim.moveHold(cp)
                             }
                             if (lava) lavaSim.endHold(vx * 0.6f, vy * 0.6f) else sparkleSim.endHold()
                         }
@@ -448,11 +519,23 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 Mode.RAINBOW -> drawRainbow(t, bpm, musicHue)
                 Mode.LAVA -> {
                     lavaSim.ensure(size.width, size.height, density)
-                    drawLava(lavaSim, c, musicBass)
+                    worldSim.ensure(size.width, size.height, density)
+                    val dream = ((zoom - 1f) / 1.5f).coerceIn(0f, 1f) * worldSim.presence
+                    withTransform({
+                        translate(zoomOffset.x, zoomOffset.y)
+                        scale(zoom, zoom, pivot = Offset.Zero)
+                    }) {
+                        drawLava(lavaSim, c, musicBass, worldSim, dream)
+                    }
                 }
                 Mode.SPARKLE -> {
                     sparkleSim.ensure(size.width, size.height, density)
-                    drawSparkles(sparkleSim, c)
+                    withTransform({
+                        translate(zoomOffset.x, zoomOffset.y)
+                        scale(zoom, zoom, pivot = Offset.Zero)
+                    }) {
+                        drawSparkles(sparkleSim, c)
+                    }
                 }
                 Mode.MUSIC -> drawMusic(bands, level, base)
             }
@@ -626,6 +709,19 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     ) { bpm = it }
                 }
 
+                if (mode == Mode.LAVA) {
+                    SectionTitle("עולם")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Chip("🐋 צורות וחיות", selected = autoCreatures) { autoCreatures = !autoCreatures }
+                        Chip("🏗 עולם חלומי", selected = worldOn) { worldOn = !worldOn }
+                    }
+                    Text(
+                        "צורות מצחיקות וחיות עוברות מעצמן. כשמשחקים, נבנה ברקע עולם — עצים, בתים ומנוף עם פועלים. צביטה בשתי אצבעות צוללת פנימה. כשמפסיקים לגעת, החלום מתפוגג.",
+                        color = Color(0x99FFFFFF),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
                 if (interactive) {
                     SectionTitle("ציור")
                     Row {
