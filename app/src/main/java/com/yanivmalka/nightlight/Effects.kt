@@ -6,12 +6,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
-import kotlin.math.min
 import kotlin.math.sin
-import kotlin.random.Random
 
 enum class Mode(val label: String) {
     SOLID("צבע"),
@@ -19,27 +18,7 @@ enum class Mode(val label: String) {
     RAINBOW("קשת"),
     LAVA("לבה"),
     SPARKLE("נצנצים"),
-    MUSIC("מוזיקה"),
-}
-
-class Spark(
-    val x: Float,
-    val y: Float,
-    val phase: Float,
-    val speed: Float,
-    val size: Float,
-    val hueShift: Float,
-)
-
-fun makeSparks(count: Int = 150): List<Spark> = List(count) {
-    Spark(
-        x = Random.nextFloat(),
-        y = Random.nextFloat(),
-        phase = Random.nextFloat() * 6.283f,
-        speed = 0.5f + Random.nextFloat() * 2f,
-        size = 1.5f + Random.nextFloat() * 3.5f,
-        hueShift = Random.nextFloat() * 60f - 30f,
-    )
+    MUSIC("אקולייזר"),
 }
 
 fun wrapHue(h: Float): Float = ((h % 360f) + 360f) % 360f
@@ -50,35 +29,38 @@ fun Color.toHsv(): FloatArray {
     return out
 }
 
-/** Speed factor: the "rhythm" slider is in beats per minute. */
-private fun beat(t: Float, bpm: Float): Float = sin(2f * PI.toFloat() * t * bpm / 60f)
+/** Same color with its hue rotated by [deg] degrees. */
+fun Color.shiftHue(deg: Float): Color {
+    if (deg == 0f) return this
+    val hsv = toHsv()
+    return Color.hsv(wrapHue(hsv[0] + deg), hsv[1], hsv[2])
+}
 
 fun DrawScope.drawSolid(color: Color) = drawRect(color)
 
+/** [t] is the animation clock in seconds; [bpm] the rhythm in beats per minute. */
 fun DrawScope.drawBreathe(t: Float, color: Color, bpm: Float) {
-    val p = 0.5f + 0.5f * beat(t, bpm)
+    val p = 0.5f + 0.5f * sin(2f * PI.toFloat() * t * bpm / 60f)
     drawRect(color.copy(alpha = 0.12f + 0.88f * p))
 }
 
-fun DrawScope.drawRainbow(t: Float, bpm: Float) {
-    val hue = wrapHue(t * bpm)
+fun DrawScope.drawRainbow(t: Float, bpm: Float, hueOffset: Float) {
+    val hue = wrapHue(t * bpm + hueOffset)
     val c1 = Color.hsv(hue, 0.85f, 1f)
     val c2 = Color.hsv(wrapHue(hue + 60f), 0.85f, 1f)
     drawRect(Brush.verticalGradient(listOf(c1, c2)))
 }
 
-fun DrawScope.drawLava(t: Float, base: Color, bpm: Float) {
+fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float) {
     val hsv = base.toHsv()
     drawRect(Color.hsv(hsv[0], hsv[1], 0.25f))
-    val s = bpm / 30f
-    val minSide = min(size.width, size.height)
-    for (i in 0 until 7) {
-        val fi = i.toFloat()
-        val x = size.width * (0.5f + 0.4f * sin(t * s * (0.30f + 0.07f * fi) + fi * 1.7f))
-        val y = size.height * (0.5f + 0.42f * sin(t * s * (0.21f + 0.05f * fi) + fi * 2.3f))
-        val r = minSide * (0.30f + 0.14f * sin(t * s * 0.5f + fi))
-        val c = Color.hsv(wrapHue(hsv[0] + (fi - 3f) * 10f), hsv[1].coerceIn(0.55f, 1f), 1f)
-        val center = Offset(x, y)
+    val sat = hsv[1].coerceIn(0.55f, 1f)
+    for (b in sim.blobs) {
+        if (!b.alive) continue
+        val r = b.r * b.grow * (1f + 0.12f * pulse)
+        if (r < 1f) continue
+        val c = Color.hsv(wrapHue(hsv[0] + b.hueShift), sat, 1f)
+        val center = Offset(b.x, b.y)
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(c, c.copy(alpha = 0.6f), c.copy(alpha = 0f)),
@@ -89,22 +71,44 @@ fun DrawScope.drawLava(t: Float, base: Color, bpm: Float) {
             center = center,
         )
     }
+    val stroke = Stroke(width = 1.2.dp.toPx())
+    for (p in sim.bubbles) {
+        val a = (p.life / p.maxLife).coerceIn(0f, 1f)
+        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), sat * 0.8f, 1f)
+        val center = Offset(p.x, p.y)
+        drawCircle(c.copy(alpha = 0.25f * a), radius = p.r, center = center)
+        drawCircle(c.copy(alpha = 0.85f * a), radius = p.r, center = center, style = stroke)
+        drawCircle(
+            Color.White.copy(alpha = 0.7f * a),
+            radius = p.r * 0.25f,
+            center = Offset(p.x - p.r * 0.35f, p.y - p.r * 0.35f),
+        )
+    }
 }
 
-fun DrawScope.drawSparkles(t: Float, base: Color, bpm: Float, sparks: List<Spark>) {
+fun DrawScope.drawSparkles(sim: SparkleSim, base: Color) {
     val hsv = base.toHsv()
     drawRect(Color.hsv(hsv[0], hsv[1], 0.12f))
-    val s = bpm / 30f
-    for (p in sparks) {
-        val tw = sin(t * p.speed * (0.4f + s) + p.phase)
+    val sat = (hsv[1] * 0.7f).coerceIn(0f, 1f)
+    val t = sim.t
+    for (s in sim.stars) {
+        if (!s.alive) continue
+        val tw = sin(t * s.speed + s.phase) * s.fadeIn
         if (tw <= 0f) continue
-        val y = ((p.y + t * 0.004f * p.speed * s) % 1f) * size.height
-        val center = Offset(p.x * size.width, y)
-        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), (hsv[1] * 0.7f).coerceIn(0f, 1f), 1f)
-        val r = p.size.dp.toPx() * (0.5f + 0.5f * tw)
+        val center = Offset(s.x * size.width, s.y * size.height)
+        val c = Color.hsv(wrapHue(hsv[0] + s.hueShift), sat, 1f)
+        val r = s.size.dp.toPx() * (0.5f + 0.5f * tw)
         drawCircle(c.copy(alpha = 0.18f * tw), radius = r * 4f, center = center)
         drawCircle(c.copy(alpha = tw), radius = r, center = center)
         drawCircle(Color.White.copy(alpha = tw * 0.9f), radius = r * 0.4f, center = center)
+    }
+    for (p in sim.bits) {
+        val a = (p.life / p.maxLife).coerceIn(0f, 1f)
+        val flicker = 0.6f + 0.4f * sin(t * 9f + p.wobble)
+        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), sat, 1f)
+        val center = Offset(p.x, p.y)
+        drawCircle(c.copy(alpha = 0.25f * a * flicker), radius = p.r * 3f, center = center)
+        drawCircle(Color.White.copy(alpha = a * flicker), radius = p.r, center = center)
     }
 }
 

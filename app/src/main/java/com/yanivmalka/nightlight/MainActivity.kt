@@ -16,7 +16,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,12 +49,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -68,6 +71,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,13 +142,23 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasMic = granted }
 
+    var musicReact by remember { mutableStateOf(prefs.getBoolean("musicReact", false)) }
     var bands by remember { mutableStateOf(FloatArray(BANDS)) }
     var level by remember { mutableFloatStateOf(0f) }
-    val sparks = remember { makeSparks() }
+    val lavaSim = remember { LavaSim() }
+    val sparkleSim = remember { SparkleSim() }
+    // Smoothed music values used by every mode (0 when music reaction is off)
+    var musicLevel by remember { mutableFloatStateOf(0f) }
+    var musicBass by remember { mutableFloatStateOf(0f) }
+    var musicHue by remember { mutableFloatStateOf(0f) }
+    var animT by remember { mutableFloatStateOf(0f) }
+    var frame by remember { mutableLongStateOf(0L) }
+    val interactive = mode == Mode.LAVA || mode == Mode.SPARKLE
 
     // Save settings
-    LaunchedEffect(mode, color, brightness, bpm) {
+    LaunchedEffect(mode, color, brightness, bpm, musicReact) {
         prefs.edit()
+            .putBoolean("musicReact", musicReact)
             .putInt("mode", mode.ordinal)
             .putInt("color", color.toArgb())
             .putFloat("brightness", brightness)
@@ -175,8 +189,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
 
     // Music analyzer runs only in music mode
-    LaunchedEffect(mode, hasMic) {
-        if (mode == Mode.MUSIC && hasMic) {
+    val listening = hasMic && (mode == Mode.MUSIC || musicReact)
+    LaunchedEffect(listening) {
+        if (listening) {
             runAudioAnalyzer { b, l ->
                 bands = b
                 level = l
@@ -184,11 +199,44 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         }
     }
 
-    // Animation clock (seconds)
-    val time by produceState(0f) {
-        val start = withFrameNanos { it }
-        while (true) {
-            withFrameNanos { now -> value = (now - start) / 1_000_000_000f }
+    // Animation + physics loop. Music gently speeds motion and shifts the hue.
+    LaunchedEffect(Unit) {
+        var last = withFrameNanos { it }
+        var hueAcc = 0f
+        var beatCooldown = 0f
+        var prevBass = 0f
+        while (isActive) {
+            withFrameNanos { now ->
+                val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                last = now
+                val reacting = hasMic && musicReact && mode != Mode.MUSIC
+                val lv = if (reacting) level else 0f
+                val b = bands
+                val bass = if (reacting && b.size >= 4) (b[0] + b[1] + b[2] + b[3]) / 4f else 0f
+                val f = 1f - kotlin.math.exp(-dt * 6f)
+                musicLevel += (lv - musicLevel) * f
+                musicBass += (bass - musicBass) * f
+                hueAcc += dt * musicLevel * 1.2f
+                val targetHue = if (reacting) 25f * sin(hueAcc) + 12f * musicBass else 0f
+                musicHue += (targetHue - musicHue) * (1f - kotlin.math.exp(-dt * 2f))
+                animT += dt * (1f + 0.8f * musicLevel)
+
+                val speed = bpm / 30f
+                when (mode) {
+                    Mode.LAVA -> lavaSim.step(dt, speed, musicLevel)
+                    Mode.SPARKLE -> {
+                        sparkleSim.step(dt, speed, musicLevel)
+                        beatCooldown -= dt
+                        if (reacting && bass > 0.7f && bass - prevBass > 0.12f && beatCooldown <= 0f) {
+                            sparkleSim.beatBurst()
+                            beatCooldown = 0.35f
+                        }
+                    }
+                    else -> {}
+                }
+                prevBass = bass
+                frame = now
+            }
         }
     }
 
@@ -196,22 +244,76 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(Unit) {
-                detectTapGestures { controlsVisible = !controlsVisible }
+            .pointerInput(interactive, controlsVisible) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!interactive || controlsVisible) {
+                        if (waitForUpOrCancellation() != null) controlsVisible = !controlsVisible
+                        return@awaitEachGesture
+                    }
+                    // Interactive modes: tap = pop, drag = push, long press = show controls
+                    var result = 0 // 0 long press, 1 tap, 2 drag
+                    var last = down.position
+                    withTimeoutOrNull(550L) {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val c = ev.changes.firstOrNull { it.id == down.id }
+                            if (c == null || !c.pressed) {
+                                result = 1
+                                break
+                            }
+                            if ((c.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                                result = 2
+                                last = c.position
+                                break
+                            }
+                        }
+                    }
+                    when (result) {
+                        0 -> {
+                            controlsVisible = true
+                            waitForUpOrCancellation()
+                        }
+                        1 -> if (mode == Mode.LAVA) lavaSim.tap(down.position) else sparkleSim.tap(down.position)
+                        else -> {
+                            var prev = down.position
+                            var pos = last
+                            while (true) {
+                                val d: Offset = pos - prev
+                                if (mode == Mode.LAVA) lavaSim.drag(pos, d) else sparkleSim.drag(pos, d)
+                                prev = pos
+                                val ev = awaitPointerEvent()
+                                val c = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!c.pressed) break
+                                c.consume()
+                                pos = c.position
+                            }
+                        }
+                    }
+                }
             }
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val t = time
+            @Suppress("UNUSED_VARIABLE") val tick = frame // redraw every frame
+            val t = animT
+            val c = color.shiftHue(musicHue)
             when (mode) {
-                Mode.SOLID -> drawSolid(color)
-                Mode.BREATHE -> drawBreathe(t, color, bpm)
-                Mode.RAINBOW -> drawRainbow(t, bpm)
-                Mode.LAVA -> drawLava(t, color, bpm)
-                Mode.SPARKLE -> drawSparkles(t, color, bpm, sparks)
+                Mode.SOLID -> drawSolid(c)
+                Mode.BREATHE -> drawBreathe(t, c, bpm)
+                Mode.RAINBOW -> drawRainbow(t, bpm, musicHue)
+                Mode.LAVA -> {
+                    lavaSim.ensure(size.width, size.height, density)
+                    drawLava(lavaSim, c, musicBass)
+                }
+                Mode.SPARKLE -> {
+                    sparkleSim.ensure(size.width, size.height, density)
+                    drawSparkles(sparkleSim, c)
+                }
                 Mode.MUSIC -> drawMusic(bands, level, color)
             }
-            // Extra dimming below the screen's minimum brightness + sleep fade-out
-            val dim = (1f - brightness) * 0.85f
+            // Extra dimming below the screen's minimum brightness + sleep fade-out.
+            // With music, the light breathes slightly brighter on the bass.
+            val dim = ((1f - brightness) * 0.85f - 0.15f * musicBass).coerceIn(0f, 1f)
             val alpha = 1f - (1f - dim) * fade
             drawRect(Color.Black.copy(alpha = alpha.coerceIn(0f, 1f)))
         }
@@ -266,9 +368,17 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         }
                     }
                 }
-                if (mode == Mode.MUSIC && !hasMic) {
+                if (mode != Mode.MUSIC) {
+                    Row(Modifier.padding(top = 10.dp)) {
+                        Chip(if (musicReact) "♪ מגיב למוזיקה: פועל" else "♪ מגיב למוזיקה: כבוי", selected = musicReact) {
+                            musicReact = !musicReact
+                            if (musicReact && !hasMic) micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                }
+                if ((mode == Mode.MUSIC || musicReact) && !hasMic) {
                     Text(
-                        "מצב מוזיקה צריך הרשאת מיקרופון כדי לשמוע את המוזיקה בחדר. הקש כאן לאישור.",
+                        "תגובה למוזיקה צריכה הרשאת מיקרופון כדי לשמוע את המוזיקה בחדר. הקש כאן לאישור.",
                         color = Color(0xFFFFC46B),
                         fontSize = 13.sp,
                         modifier = Modifier
@@ -344,7 +454,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "הקש על המסך כדי להסתיר או להציג את הפקדים",
+                    if (interactive) "הקש על המסך להסתרת הפקדים. אחר כך: נגיעה מפוצצת, גרירה דוחפת, לחיצה ארוכה מחזירה את הפקדים"
+                    else "הקש על המסך כדי להסתיר או להציג את הפקדים",
                     color = Color(0x99FFFFFF),
                     fontSize = 12.sp,
                 )
