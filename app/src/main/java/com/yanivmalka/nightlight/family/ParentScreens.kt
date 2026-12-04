@@ -34,6 +34,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +71,20 @@ private val Dim = Color(0x99FFFFFF)
 /** Full-screen code pad. The child sees only round dots; the parent types 4 digits. */
 @Composable
 fun PinPad(title: String, check: (String) -> Boolean, onSuccess: () -> Unit, onCancel: () -> Unit) {
+    // its own window: takes all touches and focus, so nothing behind it reacts
+    Dialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        // a keypad is always 1-2-3 from left to right, also in Hebrew
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            PinPadContent(title, check, onSuccess, onCancel)
+        }
+    }
+}
+
+@Composable
+private fun PinPadContent(title: String, check: (String) -> Boolean, onSuccess: () -> Unit, onCancel: () -> Unit) {
     var code by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
     LaunchedEffect(wrong) {
@@ -395,7 +414,15 @@ private fun ChildEditor(c: ChildProfile, isActive: Boolean, onDeleteActive: () -
                     }
                 }
             }
-            Note("הכול מוצג יחד עם התשובה — למשל 1 + 1 = 2 — כדי לחזק ביטחון, לא כדי לבחון.")
+            Note("הכול מוצג יחד עם התשובה — למשל \u20661 + 1 = 2\u2069 — כדי לחזק ביטחון, לא כדי לבחון.")
+            if (ChallengeKind.LETTERS_HE in active) {
+                Title("אילו אותיות להציג")
+                LetterPicker(ChallengeContent.hebrewLetters, c.hebrewLetters) { v -> edit { it.copy(hebrewLetters = v) } }
+            }
+            if (ChallengeKind.LETTERS_EN in active) {
+                Title("אילו אותיות ABC להציג")
+                LetterPicker(ChallengeContent.englishLetters, c.englishLetters) { v -> edit { it.copy(englishLetters = v) } }
+            }
         }
 
         if (c.featureOn(StarsFeature)) {
@@ -570,6 +597,30 @@ private fun Tags(tags: List<String>, addLabel: String, onChange: (List<String>) 
             }
         }
     }
+}
+
+/** Tap letters to choose them. Nothing chosen = the app picks by age. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LetterPicker(all: List<String>, chosen: Set<String>, onChange: (Set<String>) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        all.forEach { l ->
+            val on = l in chosen
+            Box(
+                Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(if (on) Gold else Color(0x22FFFFFF))
+                    .clickable { onChange(if (on) chosen - l else chosen + l) },
+                contentAlignment = Alignment.Center,
+            ) { Text(l, color = if (on) Color.Black else Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Pill("הכול", chosen.size == all.size) { onChange(all.toSet()) }
+        Pill("לפי הגיל", chosen.isEmpty()) { onChange(emptySet()) }
+    }
+    Note(if (chosen.isEmpty()) "לא נבחרו אותיות — מוצגות אותיות לפי הגיל." else "יוצגו ${chosen.size} אותיות שבחרתם.")
 }
 
 /** Reserved ad space — parent screens only, hidden on the paid plan. */

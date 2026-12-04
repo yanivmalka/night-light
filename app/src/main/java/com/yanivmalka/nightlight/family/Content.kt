@@ -10,8 +10,11 @@ object ChallengeContent {
         "🚗" to "מכונית", "⚽" to "כדור", "🌙" to "ירח", "⭐" to "כוכב", "🏠" to "בית",
         "🧸" to "דובי", "🥛" to "כוס חלב", "🛏" to "מיטה",
     )
-    private val hebrewLetters = "אבגדהוזחטיכלמנסעפצקרשת".map { it.toString() }
-    private val englishLetters = ('A'..'Z').map { it.toString() }
+    val hebrewLetters = "אבגדהוזחטיכלמנסעפצקרשת".map { it.toString() }
+    val englishLetters = ('A'..'Z').map { it.toString() }
+
+    /** keeps a math line left-to-right inside the Hebrew screen: "1 + 1 = 2", result right of "=" */
+    private fun ltr(s: String) = "\u2066$s\u2069"
     private val words = listOf(
         "אמא", "אבא", "בית", "שמש", "ירח", "כוכב", "לילה", "טוב", "ים", "גן",
         "דג", "חלב", "כדור", "פרח", "עץ", "שלום",
@@ -34,16 +37,21 @@ object ChallengeContent {
                 n.toString() to "⭐".repeat(minOf(n, 10))
             }
             ChallengeKind.LETTERS_HE -> {
-                val pool = if (age < 42) hebrewLetters.take(6) else hebrewLetters
+                val chosen = hebrewLetters.filter { it in child.hebrewLetters }
+                val pool = chosen.ifEmpty { if (age < 42) hebrewLetters.take(6) else hebrewLetters }
                 pool.random(rnd) to ""
             }
-            ChallengeKind.LETTERS_EN -> englishLetters.random(rnd).let { it to it.lowercase() }
+            ChallengeKind.LETTERS_EN -> {
+                val chosen = englishLetters.filter { it in child.englishLetters }
+                val pool = chosen.ifEmpty { if (age < 48) englishLetters.take(6) else englishLetters }
+                pool.random(rnd).let { it to it.lowercase() }
+            }
             ChallengeKind.MATH -> {
                 val top = if (age < 54) 5 else 10
                 val a = rnd.nextInt(1, top)
                 val b = rnd.nextInt(1, top - a + 1)
-                if (age >= 60 && rnd.nextBoolean()) "${a + b} − $b = $a" to ""
-                else "$a + $b = ${a + b}" to ""
+                if (age >= 60 && rnd.nextBoolean()) ltr("${a + b} − $b = $a") to ""
+                else ltr("$a + $b = ${a + b}") to ""
             }
             ChallengeKind.WORDS -> words.random(rnd) to ""
         }

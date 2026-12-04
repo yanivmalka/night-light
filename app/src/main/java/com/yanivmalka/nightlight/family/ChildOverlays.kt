@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,7 +30,18 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -175,36 +187,86 @@ private fun ProjectionFloat(context: Context, child: ChildProfile, w: Dp, h: Dp,
         }
     }
     val img = photo ?: return
-    val alpha = (sin(Math.PI * p).toFloat() * 0.6f * calm).coerceIn(0f, 1f)
+    val alpha = (sin(Math.PI * p).toFloat() * calm).coerceIn(0f, 1f)
     if (alpha <= 0.01f) return
-    val side = 150.dp
-    val drift = sin(p * 6f) * 0.03f
-    val y = when (child.projection) {
-        ProjectionStyle.CLOUD -> 0.12f + 0.05f * p
-        ProjectionStyle.MOON -> 0.08f
+    val style = child.projection
+    val px = x + sin(p * 6f) * 0.03f
+    val py = when (style) {
+        ProjectionStyle.CLOUD -> 0.16f + 0.04f * p
+        ProjectionStyle.MOON -> 0.13f
         ProjectionStyle.BUBBLE -> 0.62f - 0.3f * p
     }
-    val shape = if (child.projection == ProjectionStyle.CLOUD) RoundedCornerShape(50) else CircleShape
-    val glow = when (child.projection) {
-        ProjectionStyle.CLOUD -> Color(0xFFFFFFFF)
-        ProjectionStyle.MOON -> Color(0xFFFFE9A8)
-        ProjectionStyle.BUBBLE -> Color(0xFFB8E6FF)
-    }
-    Box(
-        Modifier
-            .offset(x = w * (x + drift) - side / 2, y = h * y)
-            .size(if (child.projection == ProjectionStyle.CLOUD) side * 1.4f else side, side)
-            .graphicsLayer { this.alpha = alpha }
-            .clip(shape)
-            .border(6.dp, glow.copy(alpha = 0.5f), shape),
-    ) {
-        Image(img, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        // soft vignette so the photo melts into the world
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Brush.radialGradient(listOf(Color.Transparent, glow.copy(alpha = 0.35f), Color(0x99000000))))
-        )
+    val wobble = sin(p * 5f) * 7f
+    // Like a projector: a faint beam of light rises from below, and the photo is painted
+    // ONTO the shape (cloud / bubble / moon) — soft edges, no frame, part of the world.
+    Canvas(Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha }) {
+        val unit = minOf(size.width, size.height) * 0.42f
+        val cx = size.width * px
+        val cy = size.height * py
+        val sw = if (style == ProjectionStyle.CLOUD) unit * 1.45f else unit
+        val sh = unit
+        val left = cx - sw / 2f
+        val top = cy - sh / 2f
+        val tint = when (style) {
+            ProjectionStyle.CLOUD -> Color(0xFFFFF4E6)
+            ProjectionStyle.MOON -> Color(0xFFFFE6A0)
+            ProjectionStyle.BUBBLE -> Color(0xFFCDEBFF)
+        }
+        // puffs that make the shape: (x, y, r) as fractions of the shape box
+        val puffs: List<FloatArray> = when (style) {
+            ProjectionStyle.CLOUD -> listOf(
+                floatArrayOf(0.30f, 0.58f, 0.25f), floatArrayOf(0.50f, 0.42f, 0.30f), floatArrayOf(0.70f, 0.55f, 0.25f),
+                floatArrayOf(0.50f, 0.66f, 0.26f), floatArrayOf(0.15f, 0.68f, 0.16f), floatArrayOf(0.86f, 0.68f, 0.15f),
+            )
+            else -> listOf(floatArrayOf(0.5f, 0.5f, 0.5f))
+        }
+        fun puffCenter(f: FloatArray) = Offset(left + f[0] * sw, top + f[1] * sh)
+        fun puffR(f: FloatArray) = f[2] * sw.coerceAtMost(sh * 1.45f) * (if (style == ProjectionStyle.CLOUD) 0.72f else 1f)
+
+        // 1. the projector's beam, from the bottom of the screen to the shape
+        val beam = Path().apply {
+            moveTo(size.width * 0.5f - 12f, size.height)
+            lineTo(size.width * 0.5f + 12f, size.height)
+            lineTo(cx + sw * 0.45f, cy + sh * 0.2f)
+            lineTo(cx - sw * 0.45f, cy + sh * 0.2f)
+            close()
+        }
+        drawPath(beam, Brush.verticalGradient(listOf(tint.copy(alpha = 0.10f), tint.copy(alpha = 0.0f)), startY = cy, endY = size.height))
+
+        // 2. the surface the light falls on
+        puffs.forEach { f ->
+            val r = puffR(f) * 1.08f
+            drawCircle(Brush.radialGradient(listOf(tint.copy(alpha = 0.22f), Color.Transparent), puffCenter(f), r), r, puffCenter(f))
+        }
+
+        // 3. the photo, masked by the shape with soft edges
+        val layer = Rect(0f, 0f, size.width, size.height)
+        drawIntoCanvas { canvas ->
+            canvas.saveLayer(layer, Paint())
+            puffs.forEach { f ->
+                val r = puffR(f)
+                drawCircle(Brush.radialGradient(0.55f to Color.Black, 1f to Color.Transparent, center = puffCenter(f), radius = r), r, puffCenter(f))
+            }
+            // center-crop the photo into the shape box
+            val ar = sw / sh
+            val iw = img.width.toFloat()
+            val ih = img.height.toFloat()
+            val (srcW, srcH) = if (iw / ih > ar) (ih * ar) to ih else iw to (iw / ar)
+            withTransform({ rotate(wobble * 0.3f, Offset(cx, cy)) }) {
+                drawImage(
+                    img,
+                    srcOffset = IntOffset(((iw - srcW) / 2f).toInt(), ((ih - srcH) / 2f).toInt()),
+                    srcSize = IntSize(srcW.toInt().coerceAtLeast(1), srcH.toInt().coerceAtLeast(1)),
+                    dstOffset = IntOffset(left.toInt(), top.toInt()),
+                    dstSize = IntSize(sw.toInt(), sh.toInt()),
+                    alpha = 0.85f,
+                    blendMode = BlendMode.SrcIn,
+                )
+            }
+            // a warm wash of projector light over the picture
+            drawRect(tint.copy(alpha = 0.18f), Offset(left, top), Size(sw, sh), blendMode = BlendMode.SrcAtop)
+            canvas.restore()
+        }
     }
 }
 

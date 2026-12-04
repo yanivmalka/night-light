@@ -642,6 +642,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val p0 = down.position
+                    // the parent's code pad / panel is on top: the world behind ignores touches
+                    if (askPin || showParent) return@awaitEachGesture
                     // the small menu button in the corner handles its own taps
                     if (!controlsVisible && p0.x < menuZone && p0.y < menuZone) return@awaitEachGesture
                     // ...and so does the ✏️ drawing button in the bottom corner

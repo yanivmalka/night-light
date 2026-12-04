@@ -60,6 +60,9 @@ data class ChildProfile(
     val dailyMinutes: Int = 0,
     val features: Map<String, Boolean> = emptyMap(),
     val challenges: Set<ChallengeKind> = emptySet(),
+    /** letters the parent chose to show; empty = by age */
+    val hebrewLetters: Set<String> = emptySet(),
+    val englishLetters: Set<String> = emptySet(),
     /** things the child loves — they become the rewards for catching a star */
     val favorites: List<String> = listOf("🦄", "🚒", "🧸"),
     /** how many stars can appear tonight (parent's bonus) */
@@ -159,6 +162,8 @@ private fun ChildProfile.toJson(): JSONObject = JSONObject().apply {
     put("dailyMinutes", dailyMinutes)
     put("features", JSONObject().also { f -> features.forEach { (k, v) -> f.put(k, v) } })
     put("challenges", JSONArray(challenges.map { it.name }))
+    put("hebrewLetters", JSONArray(hebrewLetters.toList()))
+    put("englishLetters", JSONArray(englishLetters.toList()))
     put("favorites", JSONArray(favorites))
     put("starsPerNight", starsPerNight)
     put("starsCaught", starsCaught)
@@ -184,6 +189,8 @@ private fun childFromJson(o: JSONObject): ChildProfile {
         dailyMinutes = o.optInt("dailyMinutes", 0),
         features = feats,
         challenges = ch,
+        hebrewLetters = strings(o.optJSONArray("hebrewLetters")).toSet(),
+        englishLetters = strings(o.optJSONArray("englishLetters")).toSet(),
         favorites = strings(o.optJSONArray("favorites")),
         starsPerNight = o.optInt("starsPerNight", 3),
         starsCaught = o.optInt("starsCaught", 0),
