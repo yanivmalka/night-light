@@ -27,6 +27,8 @@ object SoundEngine {
     @Volatile var fade = 1f
     /** 1 = normal tempo, smaller = slower (falling asleep). */
     @Volatile var tempo = 1f
+    /** a known melody as (MIDI note, eighths) pairs; null = gentle improvisation */
+    @Volatile var melody: IntArray? = null
 
     private val pending = ConcurrentLinkedQueue<Haptic>()
     private var thread: Thread? = null
@@ -114,6 +116,8 @@ object SoundEngine {
         var untilNote = SR / 2
         var deg = 7
         var beat = 0
+        var melodyPos = 0
+        var lastMelody: IntArray? = null
 
         while (running) {
             while (true) {
@@ -123,7 +127,23 @@ object SoundEngine {
 
             if (musicOn && musicVol > 0f) {
                 untilNote -= block
-                if (untilNote <= 0) {
+                val mel = melody
+                if (mel != lastMelody) {
+                    lastMelody = mel
+                    melodyPos = 0
+                }
+                if (untilNote <= 0 && mel != null && mel.size >= 2) {
+                    // a known tune, played from its notes, one octave up (soft and bell-like)
+                    if (melodyPos + 1 >= mel.size) melodyPos = 0
+                    val midi = mel[melodyPos]
+                    val eighths = mel[melodyPos + 1].coerceAtLeast(1)
+                    melodyPos += 2
+                    if (midi > 0) {
+                        val f = (440.0 * Math.pow(2.0, (midi + 12 - 69) / 12.0)).toFloat()
+                        voices += note(instrument, f, 0.5f)
+                    }
+                    untilNote = (SR * 0.27f * eighths / tempo.coerceIn(0.3f, 1f)).toInt()
+                } else if (untilNote <= 0) {
                     beat++
                     // gentle random walk on the pentatonic scale, sometimes resting
                     if (Random.nextFloat() > 0.15f) {

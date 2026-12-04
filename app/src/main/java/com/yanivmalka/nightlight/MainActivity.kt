@@ -85,6 +85,13 @@ import kotlin.math.exp
 import kotlin.random.Random
 import kotlinx.coroutines.isActive
 import kotlin.math.sin
+import com.yanivmalka.nightlight.family.ChildLayer
+import com.yanivmalka.nightlight.family.FamilyStore
+import com.yanivmalka.nightlight.family.KidActivity
+import com.yanivmalka.nightlight.family.MelodyFeature
+import com.yanivmalka.nightlight.family.Melodies
+import com.yanivmalka.nightlight.family.ParentPanel
+import com.yanivmalka.nightlight.family.PinPad
 
 class MainActivity : ComponentActivity() {
     override fun onStart() {
@@ -97,8 +104,22 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    /** Exit lock: Android screen pinning keeps the child inside the app. */
+    private fun setExitLock(on: Boolean) {
+        val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+        val locked = am.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE
+        if (on && !locked) runCatching { startLockTask() }
+        if (!on && locked) runCatching { stopLockTask() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (FamilyStore.family.exitLock) setExitLock(true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        FamilyStore.init(applicationContext)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -115,7 +136,11 @@ class MainActivity : ComponentActivity() {
                             lp.screenBrightness = b
                             window.attributes = lp
                         },
-                        onSleep = { finishAndRemoveTask() },
+                        onSleep = {
+                            setExitLock(false)
+                            finishAndRemoveTask()
+                        },
+                        setExitLock = { setExitLock(it) },
                     )
                 }
             }
@@ -178,12 +203,12 @@ private class TapMemo {
 }
 
 @Composable
-fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) {
+fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, setExitLock: (Boolean) -> Unit) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("nightlight", Context.MODE_PRIVATE) }
 
     var mode by remember {
-        mutableStateOf(Mode.values().getOrElse(prefs.getInt("mode", 0)) { Mode.SOLID })
+        mutableStateOf(Mode.values().getOrElse(prefs.getInt("mode", Mode.LAVA.ordinal)) { Mode.LAVA })
     }
     var color by remember { mutableStateOf(Color(prefs.getInt("color", 0xFFFF8A2B.toInt()))) }
     var brightness by remember { mutableFloatStateOf(prefs.getFloat("brightness", 0.6f)) }
@@ -192,7 +217,18 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     var sleepEndAt by remember { mutableLongStateOf(0L) }
     var remainingSec by remember { mutableLongStateOf(0L) }
     var fade by remember { mutableFloatStateOf(1f) }
-    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsVisible by remember { mutableStateOf(!FamilyStore.family.isSetUp) }
+    // Parent layer: the menu is behind the parent code once a family is set up
+    val family = FamilyStore.family
+    val child = family.activeChild
+    var askPin by remember { mutableStateOf(false) }
+    var showParent by remember { mutableStateOf(false) }
+    val requestMenu: () -> Unit = {
+        if (FamilyStore.family.isSetUp && !FamilyStore.parentUnlocked) askPin = true else controlsVisible = true
+    }
+    LaunchedEffect(controlsVisible, showParent) {
+        if (!controlsVisible && !showParent) FamilyStore.parentUnlocked = false
+    }
 
     var hasMic by remember {
         mutableStateOf(
@@ -275,7 +311,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     }
     val devMode = devUntil > System.currentTimeMillis()
 
-    BackHandler(enabled = !controlsVisible) { controlsVisible = true }
+    BackHandler(enabled = !controlsVisible) { requestMenu() }
 
     // Shake the phone: lava, clouds and sparkles roll off the screen
     // Tilting the phone: bubbles roll slowly to the lower side (only while it's being tilted —
@@ -419,6 +455,26 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             .putBoolean("windDown", windDown).putLong("devUntil", devUntil)
             .apply()
     }
+    // The active child's control panel (set by the parent) drives what the child sees
+    LaunchedEffect(child?.id, child?.mode, child?.name, child?.words) {
+        val c = child ?: return@LaunchedEffect
+        mode = c.mode
+        if (c.name.isNotBlank()) childName = c.name
+        if (c.words.isNotEmpty()) skyWords = c.words
+    }
+    // Daily time limit: when it is used up the lamp fades out gently, like the sleep timer
+    LaunchedEffect(child?.id, child?.dailyMinutes) {
+        val c = child ?: return@LaunchedEffect
+        if (c.dailyMinutes <= 0) return@LaunchedEffect
+        while (isActive) {
+            if (KidActivity.secondsToday(c.id) >= c.dailyMinutes * 60 && sleepEndAt == 0L) {
+                sleepStartAt = System.currentTimeMillis()
+                sleepEndAt = sleepStartAt + 60_000L
+            }
+            delay(15_000)
+        }
+    }
+    SoundEngine.melody = child?.takeIf { it.featureOn(MelodyFeature) }?.let { Melodies.byId(it.melody)?.notes }
     SoundEngine.musicOn = musicOn
     SoundEngine.musicVol = musicVol
     SoundEngine.instrument = instrument
@@ -499,6 +555,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             withFrameNanos { now ->
                 val rawDt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
                 last = now
+                KidActivity.tick(rawDt, mode.name)
                 // falling asleep: during the sleep timer everything gets darker, slower and calmer
                 val nowMs = System.currentTimeMillis()
                 wind = if (windDown && sleepEndAt != 0L && sleepEndAt > sleepStartAt) {
@@ -590,7 +647,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     // ...and so does the ✏️ drawing button in the bottom corner
                     if (!controlsVisible && drawControl == 2 && p0.x < menuZone && p0.y > size.height - menuZone) return@awaitEachGesture
                     if (!interactive || controlsVisible) {
-                        if (waitForUpOrCancellation() != null) controlsVisible = !controlsVisible
+                        if (waitForUpOrCancellation() != null) {
+                            if (controlsVisible) controlsVisible = false else requestMenu()
+                        }
                         return@awaitEachGesture
                     }
                     // Every finger plays on its own: tap = pop / little bubble, double tap = surprise,
@@ -676,6 +735,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
                     fun finish(f: Finger, id: PointerId, t: Long) {
                         val v = f.vel.calculateVelocity()
+                        var tapKind = KidActivity.Kind.BUBBLES
                         when (f.kind) {
                             Finger.PENDING -> {
                                 // a tap
@@ -690,9 +750,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 val cityLight = creatureTap == 0 && lava && worldOn && lavaSim.shapeAt(p0) == null &&
                                     worldSim.lightAt(p0, 10.dp.toPx())
                                 if (cityLight) {
+                                    tapKind = KidActivity.Kind.LIGHTS
                                     tapMemo.at = 0L
                                     feedback(Haptic.CREATE)
                                 } else if (creatureTap != 0) {
+                                    tapKind = if (creatureTap == 3) KidActivity.Kind.LIGHTS else KidActivity.Kind.CREATURES
                                     tapMemo.at = 0L
                                     when (creatureTap) {
                                         2 -> lavaSim.burstParts(worldSim.lastPopped)
@@ -724,6 +786,14 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                             } else sparkleSim.endHold(f.id)
                             else -> {}
                         }
+                        KidActivity.count(
+                            when (f.kind) {
+                                Finger.DRAW -> KidActivity.Kind.DRAWING
+                                Finger.SHAPE, Finger.CREATURE -> KidActivity.Kind.CREATURES
+                                Finger.PUSH, Finger.CITY -> KidActivity.Kind.MOVING
+                                else -> tapKind
+                            }
+                        )
                         f.kind = Finger.DONE
                     }
 
@@ -803,6 +873,19 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
             drawRect(Color.Black.copy(alpha = alpha.coerceIn(0f, 1f)))
         }
 
+        if (child != null && mode != Mode.MUSIC && !controlsVisible && !showParent) {
+            ChildLayer(
+                child = child,
+                calm = ((1f - wind * 3f) * fade).coerceIn(0f, 1f),
+                sleeping = sleepEndAt != 0L,
+                onStar = {
+                    feedback(Haptic.BLOOPS)
+                    KidActivity.count(KidActivity.Kind.STARS)
+                    FamilyStore.updateChild(child.id) { it.copy(starsCaught = it.starsCaught + 1) }
+                },
+            )
+        }
+
         if (!controlsVisible) {
             Box(
                 Modifier
@@ -811,7 +894,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     .size(44.dp)
                     .clip(CircleShape)
                     .background(Color(0x26FFFFFF))
-                    .clickable { controlsVisible = true },
+                    .clickable { requestMenu() },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -892,6 +975,12 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                             .clickable { SilentInstaller.install(context, uf) }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                     )
+                }
+
+                Row(Modifier.padding(top = 10.dp)) {
+                    Chip(if (family.isSetUp) "👨‍👩‍👧 אזור הורים" + (child?.let { " · ${it.avatar} ${it.name}" } ?: "") else "👨‍👩‍👧 הקמת אזור הורים", selected = false) {
+                        showParent = true
+                    }
                 }
 
                 SectionTitle("מצב")
@@ -1185,6 +1274,24 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     fontSize = 12.sp,
                 )
             }
+        }
+
+        if (showParent) {
+            BackHandler { showParent = false }
+            ParentPanel(onClose = { showParent = false }, setExitLock = setExitLock)
+        }
+        if (askPin) {
+            BackHandler { askPin = false }
+            PinPad(
+                title = "קוד הורים",
+                check = { FamilyStore.checkPin(it) },
+                onSuccess = {
+                    askPin = false
+                    FamilyStore.parentUnlocked = true
+                    controlsVisible = true
+                },
+                onCancel = { askPin = false },
+            )
         }
     }
 }
