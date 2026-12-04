@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.cos
@@ -121,7 +122,17 @@ private val CREATURES = listOf(
             p(-0.6f, -0.1f, 0.04f), p(-0.68f, 0.05f, 0.04f),
         ), 1, 1.1f, foot = 1.12f,
     ),
+    // firefly with a glowing tail
+    CreatureTemplate(
+        arrayOf(
+            p(0f, 0f, 0.2f), p(0.24f, -0.03f, 0.13f), p(-0.06f, -0.24f, 0.16f), p(0.1f, -0.26f, 0.13f),
+            p(0.34f, -0.16f, 0.03f), p(0.4f, -0.22f, 0.03f),
+            p(-0.3f, 0.06f, 0.15f, 1f),
+        ), 0, 0.6f,
+    ),
 )
+
+private val LIGHT_CREATURES = CREATURES.filter { it.hasBulb }
 
 class Swimmer(
     val t: CreatureTemplate,
@@ -156,10 +167,38 @@ class Swimmer(
 }
 
 /**
+ * Something in the city that the child can light up with a touch: in the light the dark
+ * shadow shows what it really is (a tree, a crane, a person...), and after a while it goes dark again.
+ */
+open class Lightable {
+    var litOn = false
+    /** 0..1, follows [litOn] softly. */
+    var lit = 0f
+    /** Seconds until the light goes out by itself. */
+    var litLeft = 0f
+
+    fun toggleLight() {
+        litOn = !litOn
+        litLeft = if (litOn) 45f else 0f
+    }
+
+    fun stepLight(dt: Float) {
+        if (litOn) {
+            litLeft -= dt
+            if (litLeft <= 0f) litOn = false
+        }
+        val target = if (litOn) 1f else 0f
+        // switches on quickly, goes dark slowly (no sudden darkness)
+        lit += (target - lit) * min(1f, dt * (if (litOn) 3f else 0.6f))
+        if (!litOn && lit < 0.005f) lit = 0f
+    }
+}
+
+/**
  * Something in the background city: 0 tree, 1 house, 2 building (crane), 3 stone tower (workers).
  * For buildings [built] counts half-floor panels; for towers it counts stones.
  */
-class WorldItem(val kind: Int, var x: Float, val width: Float, val height: Float, val floors: Int) {
+class WorldItem(val kind: Int, var x: Float, val width: Float, val height: Float, val floors: Int) : Lightable() {
     var grow = 0f
     var built = 0
     val seed = Random.nextInt(1000)
@@ -169,7 +208,7 @@ class WorldItem(val kind: Int, var x: Float, val width: Float, val height: Float
     val target get() = if (kind == 2) floors * 2 else floors
 }
 
-class Crane(var x: Float, var homeX: Float, val target: WorldItem, val fromLeft: Boolean) {
+class Crane(var x: Float, var homeX: Float, val target: WorldItem, val fromLeft: Boolean) : Lightable() {
     var state = 0 // 0 driving in, 1 working, 2 driving away
     var hookT = 0f // 0..1 one lift cycle: down to the truck, lift, swing round, lower onto the building
     var truck: Truck? = null
@@ -177,13 +216,13 @@ class Crane(var x: Float, var homeX: Float, val target: WorldItem, val fromLeft:
 }
 
 /** Delivery truck bringing building panels for the crane. */
-class Truck(var x: Float, var parkX: Float, val dir: Float) {
+class Truck(var x: Float, var parkX: Float, val dir: Float) : Lightable() {
     var state = 0 // 0 arriving, 1 parked, 2 leaving
     var load = 3
 }
 
 /** A little construction worker with a hard hat. */
-class Worker(var x: Float, var dir: Float, val speed: Float, var minX: Float, var maxX: Float) {
+class Worker(var x: Float, var dir: Float, val speed: Float, var minX: Float, var maxX: Float) : Lightable() {
     var step = Random.nextFloat() * 6.283f
     var leaving = false
     var job = 0 // 0 wander, 1 walk to stone pile, 2 carry stone to tower, 3 go climb
@@ -248,7 +287,7 @@ class WorldSim {
     val cranes = ArrayList<Crane>()
     var tower: TowerJob? = null
     private var clock = 0f
-    private var swimTimer = 5f
+    private var swimTimer = 4f
     private var buildTimer = 3f
     private var lastTouch = -1000f
 
@@ -288,7 +327,7 @@ class WorldSim {
 
     // searchlights from the city at night
     val beams = ArrayList<FloatArray>() // (x, phase, speed)
-    private var beamTimer = rr(50f, 90f)
+    private var beamTimer = rr(10f, 20f)
     private var beamLeft = 0f
     /** 0..1 fade of the searchlights (they show up rarely and only for a short while). */
     var beamFade = 0f
@@ -316,9 +355,16 @@ class WorldSim {
     val cityW get() = if (scale > 0f) w / scale else w
 
     // Camera looking at a wide, endless horizon: it slowly moves towards the city and sideways now and then.
-    /** Extra magnification of the camera (<1 = wider horizon, >1 = closer to the city). */
+    /** Magnification of the camera as seen on screen (<1 = wider horizon, >1 = closer to the city). */
     var camZoom = 0.9f
         private set
+    /** The camera's resting zoom (without the zoom-out while the city is moving). */
+    private var baseZoom = 0.9f
+    /** 0..1 how far the camera has pulled back because the child is moving the city. */
+    private var moveOut = 0f
+    /** The resting zoom from before the child started moving the city, and where the move started. */
+    private var zoomBeforeMove = -1f
+    private var moveStartX = 0f
     /** The world x at the middle of the screen. The land goes on forever in both directions. */
     var camX = 0f
         private set
@@ -338,6 +384,10 @@ class WorldSim {
 
     /** Dragging the city: it moves with the finger. [dx] in screen pixels. */
     fun dragCity(dx: Float) {
+        if (zoomBeforeMove < 0f) {
+            zoomBeforeMove = camZoomTarget
+            moveStartX = camX
+        }
         dragging = true
         camVel = 0f
         camX -= dx / camZoom
@@ -367,7 +417,7 @@ class WorldSim {
                 else -> camX + w * rr(-0.3f, 0.3f)
             }
         }
-        camZoom += (camZoomTarget - camZoom) * min(1f, dt * 0.07f)
+        baseZoom += (camZoomTarget - baseZoom) * min(1f, dt * 0.07f)
         val before = camX
         if (!dragging) {
             if (camVel != 0f) {
@@ -387,6 +437,34 @@ class WorldSim {
         }
         val moving = dragging || abs(camX - before) > w * 0.01f * dt
         still = if (moving) 0f else still + dt
+
+        // While the child moves the city the camera slowly pulls back to show more of the land;
+        // once it stops, it slowly comes back in.
+        val userMoving = dragging || camVel != 0f
+        moveOut = if (userMoving) min(1f, moveOut + dt * 0.45f) else max(0f, moveOut - dt * 0.3f)
+        if (!userMoving && zoomBeforeMove > 0f && still > 0.6f) {
+            camZoomTarget = if (abs(camX - moveStartX) < w * 0.5f) zoomBeforeMove else contextZoom()
+            camTimer = max(camTimer, rr(14f, 24f))
+            zoomBeforeMove = -1f
+        }
+        val ease = moveOut * moveOut * (3f - 2f * moveOut)
+        camZoom = baseZoom * (1f - 0.38f * ease)
+    }
+
+    /**
+     * How close the camera should be at the place where it stopped:
+     * lots of things there = a little farther back to see them all; a few = closer, to see them well.
+     */
+    private fun contextZoom(): Float {
+        val half = w / 1.1f / 2f
+        val n = items.count { it.x + it.width > camX - half && it.x < camX + half } +
+            cranes.count { abs(it.x - camX) < half } + workers.count { abs(it.x - camX) < half } / 2
+        return when {
+            n == 0 -> rr(0.95f, 1.05f) // empty land: things will soon grow here
+            n <= 3 -> rr(1.3f, 1.5f)
+            n <= 7 -> rr(1.05f, 1.25f)
+            else -> rr(0.8f, 0.92f)
+        }
     }
 
     /**
@@ -472,9 +550,87 @@ class WorldSim {
         targetScale = 1f
     }
 
+    /** World x of a point on the screen (the city is drawn scaled around the ground line). */
+    fun worldX(sx: Float) = camX + (sx - w / 2f) / camZoom
+    fun worldY(sy: Float) = groundY + (sy - groundY) / camZoom
+    fun screenX(wx: Float) = w / 2f + (wx - camX) * camZoom
+    fun screenY(wy: Float) = groundY + (wy - groundY) * camZoom
+
+    /** Crane mast top (world y), the same as it is drawn. */
+    fun mastTop(c: Crane) = min(groundY - h * 0.45f, groundY - c.target.height - h * 0.08f)
+    val workerH get() = h * 0.045f
+
+    /**
+     * A touch on something in the city (a person, a truck, a crane, a tree, a bush, a house...):
+     * it lights up so the child can see what the dark shape really is. Touching it again turns it off.
+     * Returns true if something was touched.
+     */
+    fun lightAt(pos: Offset, slop: Float): Boolean {
+        if (presence < 0.3f) return false
+        val x = worldX(pos.x)
+        val y = worldY(pos.y)
+        val s = slop / camZoom
+        val gy = groundY
+        if (y > gy + s) return false
+        val wh = workerH
+        workers.firstOrNull { k ->
+            abs(k.x - x) < wh * 0.3f + s && y > gy - k.lift - wh - s && y < gy - k.lift + s
+        }?.let { it.toggleLight(); lastTouch = clock; return true }
+        for (c in cranes) {
+            c.truck?.let { t ->
+                val len = c.target.width * 1.1f
+                if (abs(t.x - x) < len / 2f + s && y > gy - len * 0.35f - s) {
+                    t.toggleLight(); lastTouch = clock; return true
+                }
+            }
+        }
+        // the smallest thing under the finger wins (a bush in front of a building)
+        var best: Lightable? = null
+        var bestArea = Float.MAX_VALUE
+        for (it in items) {
+            val top = when (it.kind) {
+                2 -> gy - it.height * it.built / it.target.coerceAtLeast(1)
+                3 -> gy - stoneH * it.built - it.width * 0.6f
+                4 -> gy - it.width * 0.6f * it.grow
+                1 -> gy - it.height * 1.05f * it.grow
+                else -> gy - it.height * 1.1f * it.grow
+            }
+            val l = if (it.kind == 4) it.x - it.width * 0.15f else it.x - it.width * 0.08f
+            val r = if (it.kind == 4) it.x + it.width * 1.15f else it.x + it.width * 1.08f
+            if (x > l - s && x < r + s && y > top - s && y < gy + s) {
+                val area = (r - l) * (gy - top)
+                if (area < bestArea) {
+                    bestArea = area
+                    best = it
+                }
+            }
+        }
+        for (c in cranes) {
+            val mt = mastTop(c)
+            val mw = max(4f, w * 0.018f)
+            if (abs(c.x - x) < mw * 1.6f + s && y > mt - mw * 2.5f - s) {
+                val area = mw * 3.2f * (gy - mt)
+                if (area < bestArea) {
+                    bestArea = area
+                    best = c
+                }
+            }
+        }
+        val b = best ?: return false
+        b.toggleLight()
+        lastTouch = clock
+        return true
+    }
+
     fun step(dt: Float, creatures: Boolean, building: Boolean) {
         if (w <= 0f) return
         clock += dt
+        for (it in items) it.stepLight(dt)
+        for (k in workers) k.stepLight(dt)
+        for (c in cranes) {
+            c.stepLight(dt)
+            c.truck?.stepLight(dt)
+        }
         stepCreatures(dt, creatures, building)
         stepCreatureShields(dt)
         stepWind(dt)
@@ -559,11 +715,11 @@ class WorldSim {
         } else {
             beamFade = max(0f, beamFade - dt * 0.7f)
             if (beamFade <= 0f) beams.clear()
-            if (presence > 0.3f && dayness < 0.45f) {
+            if (presence > 0.3f && dayness < 0.55f) {
                 beamTimer -= dt
                 if (beamTimer <= 0f) {
-                    beamTimer = rr(70f, 140f) // rarely
-                    beamLeft = rr(7f, 11f) // and only briefly
+                    beamTimer = rr(18f, 35f) // often, so the night is full of friendly lights
+                    beamLeft = rr(10f, 16f)
                     beams.clear()
                     repeat(Random.nextInt(1, 3)) { beams += floatArrayOf(w * rr(0.15f, 0.85f), rr(0f, 6.28f), rr(0.15f, 0.3f)) }
                 }
@@ -762,7 +918,7 @@ class WorldSim {
         if (creatures) {
             swimTimer -= dt
             if (swimTimer <= 0f) {
-                swimTimer = rr(14f, 28f)
+                swimTimer = rr(10f, 20f)
                 spawnCreature(building && presence > 0.3f)
             }
         }
@@ -1102,7 +1258,8 @@ class WorldSim {
 
     private fun spawnCreature(onGround: Boolean) {
         val m = min(w, h)
-        val t = CREATURES[Random.nextInt(CREATURES.size)]
+        // creatures that carry a light come more often (about every second one)
+        val t = if (Random.nextFloat() < 0.55f) LIGHT_CREATURES.random() else CREATURES[Random.nextInt(CREATURES.size)]
         val scale = m * 0.13f * t.scaleMul
         val dir = if (Random.nextBoolean()) 1f else -1f
         val x = if (dir > 0) -scale * 2f else w + scale * 2f
@@ -1366,6 +1523,51 @@ private fun DrawScope.landLayer(world: WorldSim, parallax: Float, minH: Float, m
     drawPath(path, color)
 }
 
+// Real colors that show when something in the city is lit up
+private val TRUNK = Color(0xFF8B5A3C)
+private val LEAVES = Color(0xFF4CAF50)
+private val LEAVES_HI = Color(0xFF8BD17C)
+private val BUSH = Color(0xFF5DBB63)
+private val WALL = Color(0xFFF3D9A4)
+private val ROOF = Color(0xFFD9534F)
+private val DOOR = Color(0xFF9C6B45)
+private val FACADE = Color(0xFF9DB4D6)
+private val STONE = Color(0xFFC2B197)
+private val CRANE_Y = Color(0xFFFFC107)
+private val STEEL = Color(0xFF9E9E9E)
+private val TRUCK_BODY = Color(0xFF42A5F5)
+private val TRUCK_CAB = Color(0xFFEF5350)
+private val TYRE = Color(0xFF3A3A3A)
+private val SHIRT = Color(0xFF3F7DD8)
+private val VEST = Color(0xFFFF9800)
+private val PICKER_SHIRT = Color(0xFF66BB6A)
+private val SKIN = Color(0xFFF1C27D)
+private val FACE_INK = Color(0xFF4A3426)
+private val LAMP = Color(0xFFFFE9B8)
+
+/** The dark silhouette color, turning into the real color [real] as the light [lit] (0..1) comes on. */
+private fun shade(real: Color, lit: Float): Color = if (lit <= 0.01f) SIL else lerp(SIL, real, lit.coerceAtMost(1f) * 0.95f)
+
+/** How lit something is: by the child's touch, or by a passing searchlight. */
+private fun WorldSim.lightOf(o: Lightable, wx: Float, wy: Float): Float =
+    max(o.lit, if (beamFade > 0f) beamLight(screenX(wx), screenY(wy)) * 0.9f else 0f)
+
+/** A soft warm pool of light around something that was lit up. */
+private fun DrawScope.lightPool(cx: Float, cy: Float, r: Float, lit: Float) {
+    if (lit <= 0.01f || r < 1f) return
+    drawCircle(
+        Brush.radialGradient(
+            0f to LAMP.copy(alpha = 0.42f * lit),
+            0.55f to LAMP.copy(alpha = 0.16f * lit),
+            1f to Color.Transparent,
+            center = Offset(cx, cy),
+            radius = r,
+        ),
+        radius = r,
+        center = Offset(cx, cy),
+    )
+}
+
 private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
     val w = world.w
     val h = world.h
@@ -1380,9 +1582,15 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
                 val r = it.width * 0.35f * g
                 if (r > 0.5f) {
                     val cx = it.x + it.width / 2f
-                    drawCircle(SIL, radius = r, center = Offset(cx, gy - r * 0.6f))
-                    drawCircle(SIL, radius = r * 0.75f, center = Offset(cx - r * 0.8f, gy - r * 0.35f))
-                    drawCircle(SIL, radius = r * 0.75f, center = Offset(cx + r * 0.8f, gy - r * 0.35f))
+                    val lit = world.lightOf(it, cx, gy - r)
+                    lightPool(cx, gy - r * 0.6f, r * 3.2f, lit)
+                    val c = shade(BUSH, lit)
+                    drawCircle(c, radius = r, center = Offset(cx, gy - r * 0.6f))
+                    drawCircle(c, radius = r * 0.75f, center = Offset(cx - r * 0.8f, gy - r * 0.35f))
+                    drawCircle(c, radius = r * 0.75f, center = Offset(cx + r * 0.8f, gy - r * 0.35f))
+                    if (lit > 0.02f) {
+                        drawCircle(LEAVES_HI.copy(alpha = 0.6f * lit), radius = r * 0.35f, center = Offset(cx - r * 0.25f, gy - r * 0.95f))
+                    }
                     if (g > 0.7f) for (f in 0 until 3) {
                         val fx = cx + (f - 1) * r * 0.7f
                         val fy = gy - r * (1.1f + 0.25f * ((it.seed + f * 7) % 3))
@@ -1395,13 +1603,21 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
                 val trunkW = it.width * 0.16f
                 val trunkH = it.height * 0.45f * g
                 val cx = it.x + it.width / 2f
-                drawRect(SIL, topLeft = Offset(cx - trunkW / 2f, gy - trunkH), size = Size(trunkW, trunkH + 2f))
                 val cr = it.width * 0.42f * g
+                val top = gy - trunkH
+                val lit = world.lightOf(it, cx, top - cr * 0.3f)
+                lightPool(cx, top - cr * 0.2f, (it.height * g) * 0.95f, lit)
+                drawRect(shade(TRUNK, lit), topLeft = Offset(cx - trunkW / 2f, gy - trunkH), size = Size(trunkW, trunkH + 2f))
                 if (cr > 1f) {
-                    val top = gy - trunkH
-                    drawCircle(SIL, radius = cr, center = Offset(cx, top - cr * 0.6f))
-                    drawCircle(SIL, radius = cr * 0.8f, center = Offset(cx - cr * 0.7f, top - cr * 0.1f))
-                    drawCircle(SIL, radius = cr * 0.8f, center = Offset(cx + cr * 0.7f, top - cr * 0.1f))
+                    val lc = shade(LEAVES, lit)
+                    drawCircle(lc, radius = cr, center = Offset(cx, top - cr * 0.6f))
+                    drawCircle(lc, radius = cr * 0.8f, center = Offset(cx - cr * 0.7f, top - cr * 0.1f))
+                    drawCircle(lc, radius = cr * 0.8f, center = Offset(cx + cr * 0.7f, top - cr * 0.1f))
+                    if (lit > 0.02f) {
+                        // leaves catching the light
+                        drawCircle(LEAVES_HI.copy(alpha = 0.55f * lit), radius = cr * 0.45f, center = Offset(cx - cr * 0.25f, top - cr * 0.9f))
+                        drawCircle(LEAVES_HI.copy(alpha = 0.4f * lit), radius = cr * 0.3f, center = Offset(cx + cr * 0.8f, top - cr * 0.35f))
+                    }
                     // fruit (in color, so you can see what's ripe)
                     for (i in 0 until it.fruits) {
                         val a = it.seed * 0.7f + i * 2.1f
@@ -1416,18 +1632,25 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
             1 -> { // house
                 val g = it.grow
                 val bh = it.height * 0.6f * g
-                drawRect(SIL, topLeft = Offset(it.x, gy - bh), size = Size(it.width, bh + 2f))
+                val lit = world.lightOf(it, it.x + it.width / 2f, gy - bh / 2f)
+                lightPool(it.x + it.width / 2f, gy - bh * 0.6f, it.width * 1.3f, lit)
+                drawRect(shade(WALL, lit), topLeft = Offset(it.x, gy - bh), size = Size(it.width, bh + 2f))
                 val roof = Path().apply {
                     moveTo(it.x - it.width * 0.08f, gy - bh)
                     lineTo(it.x + it.width / 2f, gy - bh - it.height * 0.45f * g)
                     lineTo(it.x + it.width * 1.08f, gy - bh)
                     close()
                 }
-                drawPath(roof, SIL)
+                drawPath(roof, shade(ROOF, lit))
+                if (lit > 0.02f && g > 0.5f) {
+                    // a door and a chimney you only see in the light
+                    drawRect(DOOR.copy(alpha = lit), topLeft = Offset(it.x + it.width * 0.62f, gy - bh * 0.5f), size = Size(it.width * 0.18f, bh * 0.5f))
+                    drawCircle(WINDOW.copy(alpha = lit), radius = it.width * 0.015f, center = Offset(it.x + it.width * 0.66f, gy - bh * 0.25f))
+                }
                 if (g >= 1f) {
                     val ws = it.width * 0.2f
                     drawRect(WINDOW.copy(alpha = 0.85f), topLeft = Offset(it.x + it.width * 0.2f, gy - bh * 0.7f), size = Size(ws, ws))
-                    if (it.seed % 2 == 0) {
+                    if (it.seed % 2 == 0 && lit <= 0.02f) {
                         drawRect(WINDOW.copy(alpha = 0.7f), topLeft = Offset(it.x + it.width * 0.6f, gy - bh * 0.7f), size = Size(ws, ws))
                     }
                 }
@@ -1437,15 +1660,24 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
                 val full = it.built / 2
                 val half = it.built % 2
                 val bh = floorH * full
-                if (bh > 0f) drawRect(SIL, topLeft = Offset(it.x, gy - bh), size = Size(it.width, bh + 2f))
+                val lit = world.lightOf(it, it.x + it.width / 2f, gy - max(bh, floorH) / 2f)
+                lightPool(it.x + it.width / 2f, gy - bh * 0.5f, max(it.width * 1.2f, bh * 0.8f), lit)
+                val fc = shade(FACADE, lit)
+                if (bh > 0f) drawRect(fc, topLeft = Offset(it.x, gy - bh), size = Size(it.width, bh + 2f))
                 if (half == 1) {
-                    drawRect(SIL, topLeft = Offset(it.x, gy - bh - floorH), size = Size(it.width / 2f, floorH + 1f))
+                    drawRect(fc, topLeft = Offset(it.x, gy - bh - floorH), size = Size(it.width / 2f, floorH + 1f))
+                }
+                if (lit > 0.02f && full > 0) {
+                    // floor lines and an entrance
+                    for (f in 1 until full) drawRect(SIL.copy(alpha = 0.25f * lit), topLeft = Offset(it.x, gy - floorH * f), size = Size(it.width, max(1f, floorH * 0.06f)))
+                    drawRect(DOOR.copy(alpha = lit), topLeft = Offset(it.x + it.width * 0.42f, gy - floorH * 0.7f), size = Size(it.width * 0.16f, floorH * 0.7f))
                 }
                 val cols = 3
                 val ww = it.width / (cols * 2 + 1)
                 for (f in 0 until full) {
                     for (c in 0 until cols) {
                         if ((it.seed + f * 7 + c * 13) % 3 == 0) continue
+                        if (f == 0 && c == 1 && lit > 0.02f) continue // the entrance is there
                         drawRect(
                             WINDOW.copy(alpha = 0.75f),
                             topLeft = Offset(it.x + ww * (1 + c * 2), gy - floorH * (f + 1) + floorH * 0.3f),
@@ -1456,9 +1688,12 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
             }
             else -> { // hand-built stone tower with a little lantern on top
                 val sh = world.stoneH
+                val lit = world.lightOf(it, it.x + it.width / 2f, gy - sh * it.built / 2f)
+                lightPool(it.x + it.width / 2f, gy - sh * it.built * 0.5f, max(it.width * 2.5f, sh * it.built * 0.9f), lit)
                 for (i in 0 until it.built) {
                     val off = if (i % 2 == 0) 0f else it.width * 0.06f
-                    drawRect(SIL, topLeft = Offset(it.x + off, gy - sh * (i + 1)), size = Size(it.width * 0.94f, sh * 0.9f))
+                    val sc = if (lit > 0.01f) lerp(SIL, lerp(STONE, Color(0xFFA89474), ((it.seed + i * 5) % 3) / 3f), lit * 0.95f) else SIL
+                    drawRect(sc, topLeft = Offset(it.x + off, gy - sh * (i + 1)), size = Size(it.width * 0.94f, sh * 0.9f))
                 }
                 if (it.built >= it.target) {
                     drawCircle(WINDOW.copy(alpha = 0.35f), radius = it.width * 0.9f, center = Offset(it.x + it.width / 2f, gy - sh * it.built - it.width * 0.3f))
@@ -1473,13 +1708,14 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
         val left = tj.item.target - tj.item.built
         val sh = world.stoneH
         val sw = tj.item.width * 0.7f
+        val pc = shade(STONE, tj.item.lit)
         var i = 0
         var row = 0
         while (i < left) {
             val inRow = max(1, 3 - row)
             for (j in 0 until inRow) {
                 if (i >= left) break
-                drawRect(SIL, topLeft = Offset(tj.pileX - sw * inRow / 2f + j * sw, gy - sh * (row + 1)), size = Size(sw * 0.9f, sh * 0.85f))
+                drawRect(pc, topLeft = Offset(tj.pileX - sw * inRow / 2f + j * sw, gy - sh * (row + 1)), size = Size(sw * 0.9f, sh * 0.85f))
                 i++
             }
             row++
@@ -1512,34 +1748,52 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
             val cabRight = t.dir > 0
             val cabW = len * 0.28f
             val cabX = if (cabRight) back + len - cabW else back
-            drawRect(SIL, topLeft = Offset(back, gy - th * 0.55f), size = Size(len, th * 0.3f))
-            drawRect(SIL, topLeft = Offset(cabX, gy - th), size = Size(cabW, th * 0.75f))
+            val lit = world.lightOf(t, t.x, gy - th * 0.5f)
+            lightPool(t.x, gy - th * 0.5f, len * 0.9f, lit)
+            drawRect(shade(TRUCK_BODY, lit), topLeft = Offset(back, gy - th * 0.55f), size = Size(len, th * 0.3f))
+            drawRect(shade(TRUCK_CAB, lit), topLeft = Offset(cabX, gy - th), size = Size(cabW, th * 0.75f))
             drawRect(WINDOW.copy(alpha = 0.6f), topLeft = Offset(cabX + cabW * 0.25f, gy - th * 0.9f), size = Size(cabW * 0.5f, th * 0.25f))
             val bedX = if (cabRight) back else back + cabW
             val bedW = len - cabW
             val pw = bedW / 3.2f
+            val panel = shade(FACADE, lit)
             for (i in 0 until t.load) {
-                drawRect(SIL, topLeft = Offset(bedX + pw * 0.1f + i * pw * 1.05f, gy - th * 0.55f - th * 0.35f), size = Size(pw, th * 0.33f))
+                drawRect(panel, topLeft = Offset(bedX + pw * 0.1f + i * pw * 1.05f, gy - th * 0.55f - th * 0.35f), size = Size(pw, th * 0.33f))
             }
-            drawCircle(SIL, radius = th * 0.17f, center = Offset(back + len * 0.18f, gy - th * 0.12f))
-            drawCircle(SIL, radius = th * 0.17f, center = Offset(back + len * 0.82f, gy - th * 0.12f))
+            val tyre = shade(TYRE, lit)
+            drawCircle(tyre, radius = th * 0.17f, center = Offset(back + len * 0.18f, gy - th * 0.12f))
+            drawCircle(tyre, radius = th * 0.17f, center = Offset(back + len * 0.82f, gy - th * 0.12f))
+            if (lit > 0.02f) {
+                drawCircle(STEEL.copy(alpha = lit), radius = th * 0.07f, center = Offset(back + len * 0.18f, gy - th * 0.12f))
+                drawCircle(STEEL.copy(alpha = lit), radius = th * 0.07f, center = Offset(back + len * 0.82f, gy - th * 0.12f))
+                // headlights
+                val hx = if (cabRight) back + len else back
+                drawCircle(Brush.radialGradient(listOf(WINDOW.copy(alpha = 0.7f * lit), Color.Transparent), center = Offset(hx, gy - th * 0.4f), radius = th * 0.5f), radius = th * 0.5f, center = Offset(hx, gy - th * 0.4f))
+            }
         }
 
         // the crane: mast with lattice
-        val mastTop = min(gy - h * 0.45f, gy - target.height - h * 0.08f)
+        val mastTop = world.mastTop(c)
         val mastW = max(4f, w * 0.018f)
         val lw = max(2f, w * 0.004f)
-        drawRect(SIL, topLeft = Offset(c.x - mastW / 2f, mastTop), size = Size(lw, gy - mastTop))
-        drawRect(SIL, topLeft = Offset(c.x + mastW / 2f - lw, mastTop), size = Size(lw, gy - mastTop))
+        val lit = world.lightOf(c, c.x, (mastTop + gy) / 2f)
+        lightPool(c.x, mastTop + (gy - mastTop) * 0.35f, (gy - mastTop) * 0.75f, lit)
+        val cc = shade(CRANE_Y, lit)
+        val sc = shade(STEEL, lit)
+        drawRect(cc, topLeft = Offset(c.x - mastW / 2f, mastTop), size = Size(lw, gy - mastTop))
+        drawRect(cc, topLeft = Offset(c.x + mastW / 2f - lw, mastTop), size = Size(lw, gy - mastTop))
         var y = gy
         var left = true
         while (y > mastTop) {
             val ny = y - mastW
-            drawLine(SIL, Offset(c.x + (if (left) -mastW / 2f else mastW / 2f), y), Offset(c.x + (if (left) mastW / 2f else -mastW / 2f), ny), lw)
+            drawLine(cc, Offset(c.x + (if (left) -mastW / 2f else mastW / 2f), y), Offset(c.x + (if (left) mastW / 2f else -mastW / 2f), ny), lw)
             y = ny
             left = !left
         }
-        drawRect(SIL, topLeft = Offset(c.x - mastW, mastTop - mastW * 1.2f), size = Size(mastW * 2f, mastW * 1.2f)) // cab
+        drawRect(cc, topLeft = Offset(c.x - mastW, mastTop - mastW * 1.2f), size = Size(mastW * 2f, mastW * 1.2f)) // cab
+        if (lit > 0.02f) {
+            drawRect(WINDOW.copy(alpha = 0.8f * lit), topLeft = Offset(c.x - mastW * 0.7f, mastTop - mastW), size = Size(mastW * 0.8f, mastW * 0.6f))
+        }
 
         // the jib swings round: it picks up from the truck on one side and places on the other
         val floorH = target.height / target.floors
@@ -1561,13 +1815,13 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
         val proj = cos(ang) * sideSign // +-1 when sideways, 0 when pointing at us
         val jibEnd = c.x + jibLen * proj
         val counterEnd = c.x - w * 0.06f * proj
-        drawLine(SIL, Offset(counterEnd, mastTop), Offset(jibEnd, mastTop), lw * 1.8f)
-        drawRect(SIL, topLeft = Offset(counterEnd - mastW * 0.6f, mastTop), size = Size(mastW * 1.2f, mastW * 1.2f))
-        drawLine(SIL, Offset(c.x, mastTop - mastW * 2.4f), Offset(jibEnd, mastTop), lw)
-        drawLine(SIL, Offset(c.x, mastTop - mastW * 2.4f), Offset(counterEnd, mastTop), lw)
+        drawLine(cc, Offset(counterEnd, mastTop), Offset(jibEnd, mastTop), lw * 1.8f)
+        drawRect(sc, topLeft = Offset(counterEnd - mastW * 0.6f, mastTop), size = Size(mastW * 1.2f, mastW * 1.2f))
+        drawLine(sc, Offset(c.x, mastTop - mastW * 2.4f), Offset(jibEnd, mastTop), lw)
+        drawLine(sc, Offset(c.x, mastTop - mastW * 2.4f), Offset(counterEnd, mastTop), lw)
         if (kotlin.math.abs(proj) < 0.35f) {
             // jib pointing towards us: show its tip as a little dot
-            drawCircle(SIL, radius = mastW * (1.2f - kotlin.math.abs(proj)), center = Offset(c.x, mastTop + mastW * 0.3f))
+            drawCircle(cc, radius = mastW * (1.2f - kotlin.math.abs(proj)), center = Offset(c.x, mastTop + mastW * 0.3f))
         }
 
         if (c.state == 1) {
@@ -1581,61 +1835,87 @@ private fun DrawScope.drawCity(world: WorldSim, gy: Float) {
                 else -> topY + (roofY - topY) * ((ht - 0.75f) / 0.25f)
             }
             val cableEnd = if (c.carrying) hy - floorH else hy
-            drawLine(SIL, Offset(hx, mastTop), Offset(hx, cableEnd), lw * 0.8f)
-            drawRect(SIL, topLeft = Offset(hx - mastW * 0.4f, mastTop - lw), size = Size(mastW * 0.8f, lw * 3f))
+            drawLine(sc, Offset(hx, mastTop), Offset(hx, cableEnd), lw * 0.8f)
+            drawRect(sc, topLeft = Offset(hx - mastW * 0.4f, mastTop - lw), size = Size(mastW * 0.8f, lw * 3f))
             if (c.carrying) {
                 val pw = panelW * (0.35f + 0.65f * kotlin.math.abs(proj)) // turns with the jib
-                drawRect(SIL, topLeft = Offset(hx - pw / 2f, hy - floorH), size = Size(pw, floorH))
+                drawRect(shade(FACADE, lit), topLeft = Offset(hx - pw / 2f, hy - floorH), size = Size(pw, floorH))
             } else {
-                drawCircle(SIL, radius = lw * 2f, center = Offset(hx, hy))
+                drawCircle(sc, radius = lw * 2f, center = Offset(hx, hy))
             }
         }
     }
 
     // workers with hard hats
-    val wh = h * 0.045f
+    val wh = world.workerH
     val lw = max(2f, wh * 0.09f)
     for (k in world.workers) {
         if (k.x < cullL || k.x > cullR) continue
         val feet = gy - k.lift
         val hip = feet - wh * 0.45f
         val neck = feet - wh * 0.8f
+        val lit = world.lightOf(k, k.x, hip)
+        lightPool(k.x, hip, wh * 1.3f, lit)
+        val legs = shade(Color(0xFF3B4A6B), lit)
+        val body = shade(if (k.picker) PICKER_SHIRT else SHIRT, lit)
+        val arm = shade(SKIN, lit * 0.6f)
         val swing = if (k.lift > 0f) wh * 0.08f else sin(k.step) * wh * 0.15f
-        drawLine(SIL, Offset(k.x, hip), Offset(k.x + swing, feet), lw)
-        drawLine(SIL, Offset(k.x, hip), Offset(k.x - swing, feet), lw)
-        drawLine(SIL, Offset(k.x, hip), Offset(k.x, neck), lw * 1.4f)
+        drawLine(legs, Offset(k.x, hip), Offset(k.x + swing, feet), lw)
+        drawLine(legs, Offset(k.x, hip), Offset(k.x - swing, feet), lw)
+        drawLine(body, Offset(k.x, hip), Offset(k.x, neck), lw * 1.4f)
+        if (!k.picker && lit > 0.02f) {
+            // a bright safety vest
+            drawLine(VEST.copy(alpha = lit), Offset(k.x, hip - wh * 0.05f), Offset(k.x, neck + wh * 0.06f), lw * 1.5f)
+        }
         when {
             k.picker -> {
                 // arm reaching up while picking, basket in the other hand
                 if (k.job == 5) {
                     val reach = sin(k.pickTimer * 5f) * wh * 0.08f
-                    drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x - k.dir * wh * 0.1f, neck - wh * 0.45f + reach), lw)
+                    drawLine(arm, Offset(k.x, neck + wh * 0.05f), Offset(k.x - k.dir * wh * 0.1f, neck - wh * 0.45f + reach), lw)
                 }
                 val bx = k.x + k.dir * wh * 0.28f
                 val by = hip - wh * 0.02f
-                drawLine(SIL, Offset(k.x, neck + wh * 0.08f), Offset(bx, by - wh * 0.08f), lw)
-                drawArc(SIL, 0f, 180f, true, topLeft = Offset(bx - wh * 0.16f, by - wh * 0.12f), size = Size(wh * 0.32f, wh * 0.26f))
-                drawArc(SIL, 180f, 180f, false, topLeft = Offset(bx - wh * 0.12f, by - wh * 0.22f), size = Size(wh * 0.24f, wh * 0.22f), style = Stroke(lw * 0.6f))
+                val basket = shade(TRUNK, lit)
+                drawLine(arm, Offset(k.x, neck + wh * 0.08f), Offset(bx, by - wh * 0.08f), lw)
+                drawArc(basket, 0f, 180f, true, topLeft = Offset(bx - wh * 0.16f, by - wh * 0.12f), size = Size(wh * 0.32f, wh * 0.26f))
+                drawArc(basket, 180f, 180f, false, topLeft = Offset(bx - wh * 0.12f, by - wh * 0.22f), size = Size(wh * 0.24f, wh * 0.22f), style = Stroke(lw * 0.6f))
                 for (i in 0 until min(k.basket, 5)) {
                     drawCircle(Color(0xFFFFA62B), radius = wh * 0.045f, center = Offset(bx - wh * 0.09f + i * wh * 0.045f, by - wh * 0.01f))
                 }
             }
             k.waving -> {
                 val wave = sin(k.step * 1.5f + world.presence) * wh * 0.15f
-                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.25f + wave, neck - wh * 0.3f), lw)
-                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x - wh * 0.25f - wave, neck - wh * 0.3f), lw)
+                drawLine(arm, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.25f + wave, neck - wh * 0.3f), lw)
+                drawLine(arm, Offset(k.x, neck + wh * 0.05f), Offset(k.x - wh * 0.25f - wave, neck - wh * 0.3f), lw)
                 k.step += 0.15f
             }
             k.carrying -> {
-                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x - wh * 0.12f, neck - wh * 0.32f), lw)
-                drawLine(SIL, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.12f, neck - wh * 0.32f), lw)
-                drawRect(SIL, topLeft = Offset(k.x - wh * 0.2f, neck - wh * 0.5f), size = Size(wh * 0.4f, wh * 0.18f))
+                drawLine(arm, Offset(k.x, neck + wh * 0.05f), Offset(k.x - wh * 0.12f, neck - wh * 0.32f), lw)
+                drawLine(arm, Offset(k.x, neck + wh * 0.05f), Offset(k.x + wh * 0.12f, neck - wh * 0.32f), lw)
+                drawRect(shade(STONE, lit), topLeft = Offset(k.x - wh * 0.2f, neck - wh * 0.5f), size = Size(wh * 0.4f, wh * 0.18f))
             }
-            else -> drawLine(SIL, Offset(k.x, neck + wh * 0.08f), Offset(k.x + k.dir * wh * 0.25f, hip - wh * 0.05f), lw)
+            else -> drawLine(arm, Offset(k.x, neck + wh * 0.08f), Offset(k.x + k.dir * wh * 0.25f, hip - wh * 0.05f), lw)
         }
-        drawCircle(SIL, radius = wh * 0.11f, center = Offset(k.x, neck - wh * 0.1f))
-        if (!k.picker) {
-            drawCircle(WINDOW.copy(alpha = 0.9f), radius = wh * 0.12f, center = Offset(k.x, neck - wh * 0.16f))
+        val head = Offset(k.x, neck - wh * 0.1f)
+        drawCircle(shade(SKIN, lit), radius = wh * 0.11f, center = head)
+        if (lit > 0.3f) {
+            // in the light you can see it's just a friendly, smiling person
+            val fa = ((lit - 0.3f) / 0.7f).coerceIn(0f, 1f)
+            val ink = FACE_INK.copy(alpha = fa)
+            drawCircle(ink, radius = wh * 0.016f, center = Offset(head.x - wh * 0.04f + k.dir * wh * 0.02f, head.y - wh * 0.01f))
+            drawCircle(ink, radius = wh * 0.016f, center = Offset(head.x + wh * 0.04f + k.dir * wh * 0.02f, head.y - wh * 0.01f))
+            drawArc(ink, 20f, 140f, false, topLeft = Offset(head.x - wh * 0.05f + k.dir * wh * 0.02f, head.y - wh * 0.01f), size = Size(wh * 0.1f, wh * 0.06f), style = Stroke(max(1f, wh * 0.014f)))
+        }
+        if (k.picker) {
+            if (lit > 0.02f) {
+                // a straw sun hat
+                drawRect(Color(0xFFE8C872).copy(alpha = lit), topLeft = Offset(k.x - wh * 0.16f, neck - wh * 0.2f), size = Size(wh * 0.32f, wh * 0.035f))
+                drawArc(Color(0xFFE8C872).copy(alpha = lit), 180f, 180f, true, topLeft = Offset(k.x - wh * 0.09f, neck - wh * 0.29f), size = Size(wh * 0.18f, wh * 0.18f))
+            }
+        } else {
+            // hard hat
+            drawArc(WINDOW.copy(alpha = 0.9f), 180f, 180f, true, topLeft = Offset(k.x - wh * 0.12f, neck - wh * 0.28f), size = Size(wh * 0.24f, wh * 0.24f))
             drawRect(WINDOW.copy(alpha = 0.9f), topLeft = Offset(k.x - wh * 0.16f, neck - wh * 0.17f), size = Size(wh * 0.32f, wh * 0.04f))
         }
     }

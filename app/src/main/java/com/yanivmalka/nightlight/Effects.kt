@@ -10,6 +10,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
@@ -63,18 +66,23 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
     drawRect(Color.hsv(hsv[0], hsv[1], 0.25f))
     val sat = hsv[1].coerceIn(0.55f, 1f)
     if (world != null) drawSky(world, maxOf(dream, world.presence * 0.55f))
-    // echoes of the child's drawings, far away in the background
+    // the child's drawings and the funny shapes are soft clouds, in the colors of the sky's clouds
+    val cloudBase = cloudColor(world?.dayness ?: 0f)
+    fun cloudTint(hueShift: Float, amount: Float): Color = androidx.compose.ui.graphics.lerp(
+        cloudBase, Color.hsv(wrapHue(hsv[0] + hueShift), 0.45f, 1f), amount,
+    )
+    val nc = drawContext.canvas.nativeCanvas
+    // echoes of the child's drawings: faraway clouds in the background
     for (e in sim.echoes) {
-        val a = (minOf(e.age / 2.5f, (e.life - e.age) / 3f).coerceIn(0f, 1f)) * (0.14f + 0.42f * (1f - e.depth))
+        val a = (minOf(e.age / 2.5f, (e.life - e.age) / 3f).coerceIn(0f, 1f)) * (0.12f + 0.38f * (1f - e.depth))
         if (a <= 0.01f) continue
-        val c = Color.hsv(wrapHue(hsv[0] + e.hueShift), sat * (0.6f + 0.4f * (1f - e.depth)), 1f)
         val ca = kotlin.math.cos(e.angle)
         val sa = sin(e.angle)
         val path = linePath(e.parts, e.lineGap) { p ->
             (e.x + (p[0] * ca - p[1] * sa) * e.scale) to (e.y + (p[0] * sa + p[1] * ca) * e.scale)
         }
         val r = (e.parts[0][2] * e.scale).coerceAtLeast(1.5f)
-        drawPath(path, c.copy(alpha = a), style = Stroke(width = r * 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        cloudStroke(nc, path, cloudTint(e.hueShift, 0.15f), a, r)
     }
     val blobAlpha = 1f - 0.6f * dream
     for (b in sim.blobs) {
@@ -83,78 +91,76 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         if (r < 1f) continue
         val c = Color.hsv(wrapHue(hsv[0] + b.hueShift), sat, 1f)
         val center = Offset(b.x, b.y)
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(c.copy(alpha = blobAlpha), c.copy(alpha = 0.6f * blobAlpha), c.copy(alpha = 0f)),
-                center = center,
-                radius = r,
-            ),
-            radius = r,
+        val brush = Brush.radialGradient(
+            colors = listOf(c.copy(alpha = blobAlpha), c.copy(alpha = 0.6f * blobAlpha), c.copy(alpha = 0f)),
             center = center,
+            radius = r,
         )
+        if (kotlin.math.abs(b.sqX) + kotlin.math.abs(b.sqY) > 0.01f) {
+            // squashed against the screen edge, like a water bubble
+            val sx = 1f - b.sqX + 0.5f * b.sqY
+            val sy = 1f - b.sqY + 0.5f * b.sqX
+            scale(sx, sy, pivot = center) { drawCircle(brush = brush, radius = r, center = center) }
+        } else {
+            drawCircle(brush = brush, radius = r, center = center)
+        }
     }
     if (world != null) {
         drawWorld(world, Color.hsv(wrapHue(hsv[0] + 180f), 0.5f, 1f), dream)
         drawClouds(world)
     }
-    // Funny shapes (double tap): soft lava clouds that form, float and dissolve
+    // Funny shapes (double tap) and the child's drawings: soft clouds that form, float and dissolve
+    val t = sim.clock
     for (sh in sim.shapes) {
         val form = (sh.age / sh.formTime).coerceIn(0f, 1f)
         val fadeOut = ((sh.life - sh.age) / 1.2f).coerceIn(0f, 1f)
         val a = form * fadeOut
         if (a <= 0f) continue
-        val c = Color.hsv(wrapHue(hsv[0] + sh.hueShift), sat, 1f)
-        if (sh.lineGap > 0f) {
-            // a child's drawing: one smooth glowing line instead of hundreds of circles
-            val path = linePath(sh.parts, sh.lineGap) { sh.partX(it) to sh.partY(it) }
-            val r = sh.parts[0][2] * sh.scale * (0.4f + 0.6f * form) * 1.1f
-            drawPath(path, c.copy(alpha = 0.35f * a), style = Stroke(width = r * 2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-            drawPath(path, c.copy(alpha = a), style = Stroke(width = r * 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-            continue
-        }
-        for (part in sh.parts) {
-            val center = Offset(sh.partX(part), sh.partY(part))
-            val r = part[2] * sh.scale * (0.4f + 0.6f * form) * 1.1f
-            if (r < 1f) continue
-            drawCircle(
-                brush = Brush.radialGradient(
-                    0f to c.copy(alpha = a),
-                    0.82f to c.copy(alpha = a),
-                    1f to c.copy(alpha = 0f),
-                    center = center,
-                    radius = r,
-                ),
-                radius = r,
-                center = center,
+        val joy = (sh.joy / 0.6f).coerceIn(0f, 1f) * minOf(1f, (sh.joyMax - sh.joy) * 5f + 0.3f)
+        // a happy shape glows in rainbow colors
+        val c = if (joy > 0.01f) {
+            androidx.compose.ui.graphics.lerp(
+                cloudTint(sh.hueShift, 0.22f),
+                Color.hsv(wrapHue(t * 160f + sh.wobble * 57f), 0.55f, 1f),
+                joy * 0.75f,
             )
+        } else cloudTint(sh.hueShift, 0.22f)
+        if (sh.lineGap > 0f) {
+            // a child's drawing: a cloud along the drawn line
+            val path = linePath(sh.parts, sh.lineGap) { sh.partX(it) to sh.partY(it) }
+            val r = sh.parts[0][2] * sh.scale * (0.5f + 0.5f * form)
+            cloudStroke(nc, path, c, a, r)
+            // little puffs along the line make the edge fluffy
+            val n = sh.parts.size
+            val stride = (n / 28).coerceAtLeast(1)
+            var i = 0
+            while (i < n) {
+                val p = sh.parts[i]
+                val pr = r * (1.5f + 0.6f * sin(i * 1.7f + sh.wobble))
+                cloudPuff(nc, sh.partX(p), sh.partY(p), pr, c, 0.45f * a)
+                i += stride
+            }
+        } else {
+            for ((i, part) in sh.parts.withIndex()) {
+                val r = part[2] * sh.scale * (0.5f + 0.5f * form) * (1.2f + 0.08f * sin(t * 1.3f + i + sh.wobble))
+                if (r < 1f) continue
+                cloudPuff(nc, sh.partX(part), sh.partY(part), r, c, 0.7f * a)
+            }
         }
+        if (joy > 0.01f) drawHappyFace(sh, joy * a)
     }
-    // Light shields: a shimmering bubble of light around a shape, for a short while
+    // Twinkling shapes: little golden stars dance around them, inviting a touch
     for (sh in sim.shapes) {
-        if (sh.shield <= 0f) continue
-        val life = sh.shield / sh.shieldMax
-        val a = (minOf(1f, (1f - life) * 6f) * minOf(1f, sh.shield / 0.8f)).coerceIn(0f, 1f)
+        if (sh.twinkle <= 0f || sh.dissolved) continue
+        val a = (minOf(sh.twinkle / 1f, (9f - sh.twinkle) * 2f)).coerceIn(0f, 1f)
         if (a <= 0.01f) continue
-        val shimmer = 0.85f + 0.15f * sin(sh.age * 9f + sh.wobble)
-        val r = sh.shieldR * (0.96f + 0.04f * sin(sh.age * 5f))
-        val center = Offset(sh.x, sh.y)
-        val c = Color.hsv(wrapHue(hsv[0] + 180f + sh.hueShift), 0.35f, 1f)
-        drawCircle(
-            Brush.radialGradient(
-                0f to Color.Transparent,
-                0.72f to c.copy(alpha = 0.10f * a),
-                0.93f to c.copy(alpha = 0.45f * a * shimmer),
-                1f to c.copy(alpha = 0f),
-                center = center,
-                radius = r,
-            ),
-            radius = r,
-            center = center,
-        )
-        drawCircle(Color.White.copy(alpha = 0.55f * a * shimmer), radius = r * 0.93f, center = center, style = Stroke(width = 1.5.dp.toPx()))
-        // a glint that runs around the shield
-        val ga = sh.age * 2.2f + sh.wobble
-        drawCircle(Color.White.copy(alpha = 0.7f * a), radius = 3.dp.toPx(), center = Offset(sh.x + kotlin.math.cos(ga) * r * 0.93f, sh.y + sin(ga) * r * 0.93f))
+        val rr = sh.reach * sh.scale * 1.05f
+        for (k in 0 until 5) {
+            val ang = t * 1.4f + k * 1.2566f + sh.wobble
+            val rad = rr * (0.85f + 0.15f * sin(t * 2.3f + k))
+            val tw = 0.5f + 0.5f * sin(t * 6f + k * 2.1f)
+            drawTwinkle(Offset(sh.x + kotlin.math.cos(ang) * rad, sh.y + sin(ang) * rad), (4f + 4f * tw).dp.toPx(), a * (0.55f + 0.45f * tw))
+        }
     }
     // Drawings in progress (one line per finger): a glowing lava line
     if (sim.drawing.isNotEmpty() || sim.activeStrokes.isNotEmpty()) {
@@ -178,11 +184,17 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         drawPath(path, c.copy(alpha = 0.35f), style = Stroke(width = r * 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         drawPath(path, c.copy(alpha = 0.95f), style = Stroke(width = r * 1.1f, cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
-    // Droplets from popped lava: soft and out of focus, like lava bursting in water
+    // Droplets from popped lava: soft and out of focus, like lava bursting in water; confetti in rainbow colors
     for (p in sim.bubbles) {
         val a = (p.life / p.maxLife).coerceIn(0f, 1f)
-        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), sat, 1f)
         val center = Offset(p.x, p.y)
+        if (p.gen == -1) {
+            val cc = Color.hsv(wrapHue(p.hueShift), 0.65f, 1f)
+            drawCircle(cc.copy(alpha = 0.9f * a), radius = p.r, center = center)
+            drawCircle(Color.White.copy(alpha = 0.5f * a), radius = p.r * 0.35f, center = Offset(p.x - p.r * 0.3f, p.y - p.r * 0.3f))
+            continue
+        }
+        val c = Color.hsv(wrapHue(hsv[0] + p.hueShift), sat, 1f)
         val r = p.r * (1.6f + 0.6f * (1f - a))
         drawCircle(
             brush = Brush.radialGradient(
@@ -198,6 +210,95 @@ fun DrawScope.drawLava(sim: LavaSim, base: Color, pulse: Float, world: WorldSim?
         drawWind(world)
         drawBirds(world)
     }
+}
+
+/** The color of clouds: soft white by day, moonlit lilac at night. */
+fun cloudColor(dayness: Float) = Color(
+    0.72f + 0.28f * dayness,
+    0.74f + 0.26f * dayness,
+    0.86f + 0.14f * dayness,
+)
+
+private val cloudPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+private val blurCache = HashMap<Int, android.graphics.BlurMaskFilter>()
+
+private fun blur(r: Float): android.graphics.BlurMaskFilter {
+    val k = r.toInt().coerceIn(1, 120)
+    return blurCache.getOrPut(k) { android.graphics.BlurMaskFilter(k.toFloat(), android.graphics.BlurMaskFilter.Blur.NORMAL) }
+}
+
+private fun Color.argb(alpha: Float): Int = android.graphics.Color.argb(
+    (alpha.coerceIn(0f, 1f) * 255).toInt(), (red * 255).toInt(), (green * 255).toInt(), (blue * 255).toInt(),
+)
+
+/** A soft, fluffy cloud along a line (a drawing). */
+private fun cloudStroke(nc: android.graphics.Canvas, path: Path, c: Color, a: Float, r: Float) {
+    val ap = path.asAndroidPath()
+    val p = cloudPaint
+    p.style = android.graphics.Paint.Style.STROKE
+    p.strokeCap = android.graphics.Paint.Cap.ROUND
+    p.strokeJoin = android.graphics.Paint.Join.ROUND
+    p.strokeWidth = r * 4f
+    p.maskFilter = blur(r * 1.3f)
+    p.color = c.argb(0.38f * a)
+    nc.drawPath(ap, p)
+    p.strokeWidth = r * 2.4f
+    p.maskFilter = blur(r * 0.6f)
+    p.color = c.argb(0.6f * a)
+    nc.drawPath(ap, p)
+    p.maskFilter = null
+}
+
+/** One soft cloud puff. */
+private fun cloudPuff(nc: android.graphics.Canvas, x: Float, y: Float, r: Float, c: Color, a: Float) {
+    val p = cloudPaint
+    p.style = android.graphics.Paint.Style.FILL
+    p.maskFilter = blur(r * 0.4f)
+    p.color = c.argb(a)
+    nc.drawCircle(x, y, r, p)
+    p.maskFilter = null
+}
+
+/** A happy face on a shape that was caught: two eyes, a big smile and rosy cheeks. */
+private fun DrawScope.drawHappyFace(sh: ShapeBlob, a: Float) {
+    val s = sh.scale
+    val ink = Color(0xFF3A3550).copy(alpha = 0.8f * a)
+    fun at(dx: Float, dy: Float): Offset {
+        val ca = kotlin.math.cos(sh.angle)
+        val sa = sin(sh.angle)
+        return Offset(sh.x + (dx * ca - dy * sa) * s, sh.y + (dx * sa + dy * ca) * s)
+    }
+    // eyes blink now and then
+    val blink = if (((sh.joy * 1.3f) % 2.2f) < 0.12f) 0.25f else 1f
+    for (ex in listOf(-0.17f, 0.17f)) {
+        val e = at(ex, -0.1f)
+        drawOval(ink, topLeft = Offset(e.x - s * 0.045f, e.y - s * 0.06f * blink), size = Size(s * 0.09f, s * 0.12f * blink))
+    }
+    val m = at(0f, 0.02f)
+    drawArc(
+        ink, 15f + sh.angle * 57.3f, 150f, false,
+        topLeft = Offset(m.x - s * 0.2f, m.y - s * 0.14f),
+        size = Size(s * 0.4f, s * 0.3f),
+        style = Stroke(width = s * 0.045f, cap = StrokeCap.Round),
+    )
+    for (cx in listOf(-0.3f, 0.3f)) {
+        drawCircle(Color(0xFFFF8FA3).copy(alpha = 0.45f * a), radius = s * 0.07f, center = at(cx, 0.06f))
+    }
+}
+
+/** A little four-pointed golden twinkle. */
+private fun DrawScope.drawTwinkle(c: Offset, r: Float, a: Float) {
+    val gold = Color(0xFFFFE08A)
+    drawCircle(Brush.radialGradient(listOf(gold.copy(alpha = 0.5f * a), Color.Transparent), center = c, radius = r * 1.8f), radius = r * 1.8f, center = c)
+    val path = Path().apply {
+        moveTo(c.x, c.y - r)
+        quadraticBezierTo(c.x, c.y, c.x + r, c.y)
+        quadraticBezierTo(c.x, c.y, c.x, c.y + r)
+        quadraticBezierTo(c.x, c.y, c.x - r, c.y)
+        quadraticBezierTo(c.x, c.y, c.x, c.y - r)
+        close()
+    }
+    drawPath(path, Color.White.copy(alpha = 0.95f * a))
 }
 
 /** A line through the points; where two points are farther apart than [gap] (unit space) a new line starts. */

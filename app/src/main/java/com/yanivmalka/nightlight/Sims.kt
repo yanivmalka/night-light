@@ -38,6 +38,11 @@ class Blob(var x: Float, var y: Float, var r: Float, val hueShift: Float, val ph
     var grow = 1f
     var spawned = false // created by the user (long press)
     var held = false // under a finger
+    /** Jelly squash against the screen edges (x and y), and how fast it springs back. */
+    var sqX = 0f
+    var sqY = 0f
+    var sqVX = 0f
+    var sqVY = 0f
 }
 
 /** A lava "cloud" that briefly takes a funny shape — like shapes you spot in clouds. */
@@ -61,16 +66,20 @@ class ShapeBlob(
     var angle = 0f
     var spin = 0f
     var held = false
-    /** Light shield: seconds left (0 = none); while it's on, everything that touches it is chased away. */
-    var shield = 0f
-    var shieldMax = 1f
-    var shieldTimer = rnd(5f, 12f)
+    /**
+     * Now and then a shape twinkles with little golden stars, inviting a touch (seconds left).
+     * Touching or catching it then makes it happy: [joy] seconds of jumping, a smiling face,
+     * rainbow colors and confetti.
+     */
+    var twinkle = 0f
+    var twinkleTimer = rnd(3f, 8f)
+    var joy = 0f
+    val joyMax = 5f
 
     /** Radius of the whole shape (unit space). */
     val reach: Float = parts.maxOf { sqrt(it[0] * it[0] + it[1] * it[1]) + it[2] }
     /** Radius of gyration squared (unit space), for physical spinning. */
     val gyr2: Float = parts.map { it[0] * it[0] + it[1] * it[1] + it[2] * it[2] * 0.5f }.average().toFloat().coerceAtLeast(0.02f)
-    val shieldR get() = reach * scale * 1.18f
 
     private var cachedAngle = Float.NaN
     private var ca = 1f
@@ -243,7 +252,9 @@ class LavaSim {
     val drawing = ArrayList<Offset>()
     /** Lines being drawn right now, one per finger. */
     val activeStrokes = HashMap<Long, ArrayList<Offset>>()
-    private var clock = 0f // real seconds
+    /** Real seconds since start. */
+    var clock = 0f
+        private set
     private var drawingStartedAt = 0f
     private var strokeEndedAt = 0f
     /** The child's recent drawings, and their echoes drawn in the background for a while. */
@@ -256,6 +267,15 @@ class LavaSim {
 
     /** After a shake, walls are off for a moment so things can roll off the screen. */
     private var wallsOff = 0f
+
+    /** How the phone was just tilted (screen units, about -1..1): bubbles roll slowly that way. */
+    private var tiltX = 0f
+    private var tiltY = 0f
+
+    fun tilt(x: Float, y: Float) {
+        tiltX = x
+        tiltY = y
+    }
 
     fun ensure(width: Float, height: Float, dens: Float) {
         if (width <= 0f || height <= 0f) return
@@ -323,12 +343,26 @@ class LavaSim {
             // lava-lamp flow: slow rise/fall + sideways wander
             b.vx += cos(t * 0.23f + b.phase) * m * 0.025f * k * dt
             b.vy += sin(t * 0.17f + b.phase * 1.3f) * m * 0.035f * k * dt
-            // soft walls (off for a moment after a shake: blobs roll out and come back later)
+            // tilting the phone: bubbles roll slowly downhill (little ones more than big ones)
+            val tk = if (b.spawned) 1.1f else 0.55f
+            b.vx += tiltX * m * tk * dt
+            b.vy += tiltY * m * tk * dt
+            // soft springy walls, like water bubbles: they squash a little and bounce back slowly
+            // (off for a moment after a shake: blobs roll out and come back later)
+            val rr0 = b.r * b.grow
+            var sqTX = 0f
+            var sqTY = 0f
             if (wallsOff <= 0f) {
-                if (b.x < 0f) b.vx += -b.x * 2.5f * dt
-                if (b.x > w) b.vx -= (b.x - w) * 2.5f * dt
-                if (b.y < 0f) b.vy += -b.y * 2.5f * dt
-                if (b.y > h) b.vy -= (b.y - h) * 2.5f * dt
+                val e = rr0 * 0.55f
+                if (b.x < e) { b.vx += (e - b.x) * 7f * dt; sqTX = (e - b.x) / rr0.coerceAtLeast(1f) }
+                if (b.x > w - e) { b.vx -= (b.x - (w - e)) * 7f * dt; sqTX = (b.x - (w - e)) / rr0.coerceAtLeast(1f) }
+                if (b.y < e) { b.vy += (e - b.y) * 7f * dt; sqTY = (e - b.y) / rr0.coerceAtLeast(1f) }
+                if (b.y > h - e) { b.vy -= (b.y - (h - e)) * 7f * dt; sqTY = (b.y - (h - e)) / rr0.coerceAtLeast(1f) }
+                // jelly: the squash follows the wall with a slow wobble
+                b.sqVX += ((sqTX.coerceAtMost(0.35f) - b.sqX) * 55f - b.sqVX * 4f) * dt
+                b.sqVY += ((sqTY.coerceAtMost(0.35f) - b.sqY) * 55f - b.sqVY * 4f) * dt
+                b.sqX = (b.sqX + b.sqVX * dt).coerceIn(-0.25f, 0.4f)
+                b.sqY = (b.sqY + b.sqVY * dt).coerceIn(-0.25f, 0.4f)
             } else {
                 val rr = b.r * b.grow
                 if (b.x < -rr || b.x > w + rr || b.y < -rr || b.y > h + rr) {
@@ -385,22 +419,10 @@ class LavaSim {
             if (s.held) {
                 // in the hand it doesn't dissolve
                 s.age = min(s.age, max(s.formTime, s.life - 4f))
+                stepJoy(s, dt, m) // still happy in the hand
                 continue
             }
-            // a light shield now and then, for a short random while
-            if (s.shield > 0f) {
-                s.shield = max(0f, s.shield - dt)
-            } else if (!s.dissolved) {
-                s.shieldTimer -= dt
-                if (s.shieldTimer <= 0f) {
-                    s.shieldTimer = rnd(6f, 14f)
-                    if (Random.nextFloat() < 0.45f) {
-                        s.shieldMax = rnd(2.5f, 6f)
-                        s.shield = s.shieldMax
-                        listener?.invoke(Haptic.SMALL)
-                    }
-                }
-            }
+            stepJoy(s, dt, m)
             // rubber ball: flies, spins, and slowly loses speed (a soft wobble keeps it alive)
             s.vx += sin(s.age * 0.8f + s.wobble) * m * 0.02f * dt
             s.vy += cos(s.age * 0.6f + s.wobble) * m * 0.015f * dt
@@ -408,6 +430,9 @@ class LavaSim {
             s.vx *= sd
             s.vy *= sd
             s.spin *= exp(-0.7f * dt)
+            // clouds drift a little with the tilt too
+            s.vx += tiltX * m * 0.35f * dt
+            s.vy += tiltY * m * 0.35f * dt
             val sp = hypot(s.vx, s.vy)
             val maxSp = m * 6f
             if (sp > maxSp) {
@@ -430,7 +455,8 @@ class LavaSim {
             }
             if (!s.dissolved && s.age > s.life - 1.2f) {
                 s.dissolved = true
-                s.shield = 0f
+                s.twinkle = 0f
+                s.joy = 0f
                 for (p in s.parts) {
                     val cx = s.partX(p)
                     val cy = s.partY(p)
@@ -440,46 +466,65 @@ class LavaSim {
             }
             if (s.age >= s.life) iter.remove()
         }
-        // shields chase away everything that touches them
-        for (s in shapes) {
-            if (s.shield <= 0f) continue
-            val sr = s.shieldR
-            for (b in blobs) {
-                if (!b.alive || b.held) continue
-                val dx = b.x - s.x
-                val dy = b.y - s.y
-                val d = hypot(dx, dy).coerceAtLeast(1f)
-                val touch = sr + b.r * b.grow * 0.45f
-                if (d < touch) {
-                    val f = (1f - d / touch) * m * 9f * dt
-                    b.vx += dx / d * f + s.vx * 0.05f
-                    b.vy += dy / d * f + s.vy * 0.05f
-                }
+    }
+
+    /** The golden twinkle that invites a touch, and the happy dance after it. */
+    private fun stepJoy(s: ShapeBlob, dt: Float, m: Float) {
+        if (s.dissolved) return
+        if (s.joy > 0f) {
+            s.joy = max(0f, s.joy - dt)
+            val j = s.joy
+            // happy little hops, about one a second, and a wiggle
+            val before = (j + dt) * 1.1f
+            if (before.toInt() != (j * 1.1f).toInt() && j > 0.6f) {
+                s.vy -= m * rnd(0.5f, 0.75f)
+                s.spin += rnd(-2.5f, 2.5f)
+                listener?.invoke(Haptic.SMALL)
             }
-            for (o in shapes) {
-                if (o === s || o.held) continue
-                val dx = o.x - s.x
-                val dy = o.y - s.y
-                val d = hypot(dx, dy).coerceAtLeast(1f)
-                val touch = sr + o.reach * o.scale * 0.8f
-                if (d < touch) {
-                    val f = (1f - d / touch) * m * 10f * dt
-                    o.vx += dx / d * f
-                    o.vy += dy / d * f
-                    o.spin += (if (Random.nextBoolean()) 1f else -1f) * 4f * dt
-                }
-            }
-            for (p in bubbles) {
-                val dx = p.x - s.x
-                val dy = p.y - s.y
-                val d = hypot(dx, dy).coerceAtLeast(1f)
-                if (d < sr) {
-                    val f = m * 6f * dt
-                    p.vx += dx / d * f
-                    p.vy += dy / d * f
-                }
-            }
+            // confetti keeps falling from it
+            if (Random.nextFloat() < dt * 14f * min(1f, j)) confetti(s, 1)
+            return
         }
+        if (s.twinkle > 0f) {
+            s.twinkle = max(0f, s.twinkle - dt)
+            return
+        }
+        s.twinkleTimer -= dt
+        if (s.twinkleTimer <= 0f) {
+            s.twinkleTimer = rnd(5f, 10f)
+            if (Random.nextFloat() < 0.6f) s.twinkle = rnd(6f, 9f)
+        }
+    }
+
+    /** Colorful confetti from a happy shape. */
+    private fun confetti(s: ShapeBlob, count: Int) {
+        val m = min(w, h)
+        repeat(count) {
+            val p = s.parts[Random.nextInt(s.parts.size)]
+            val a = rnd(-2.6f, -0.5f) // mostly upwards
+            val sp = m * rnd(0.25f, 0.8f)
+            bubbles += Particle(
+                s.partX(p), s.partY(p), cos(a) * sp, sin(a) * sp,
+                r = density * rnd(3f, 7f), maxLife = rnd(1.6f, 3f), hueShift = rnd(0f, 360f),
+            ).also { it.gen = -1 } // -1 = confetti: drawn in bright rainbow colors
+        }
+        trim()
+    }
+
+    /** The child caught a twinkling shape: it jumps with joy, smiles, shines in rainbow colors and throws confetti. */
+    fun celebrate(s: ShapeBlob) {
+        val m = min(w, h)
+        val first = s.joy <= 0f
+        s.twinkle = 0f
+        s.joy = s.joyMax
+        // a happy shape stays a while longer
+        s.age = min(s.age, max(s.formTime, s.life - s.joyMax - 4f))
+        if (!s.held) {
+            s.vy = -m * rnd(0.9f, 1.3f)
+            s.spin += rnd(-4f, 4f)
+        }
+        confetti(s, if (first) 45 else 20)
+        listener?.invoke(Haptic.BLOOPS)
     }
 
     /** The screen edges are the frame: shapes bounce off them like rubber balls and start to spin. */
@@ -539,11 +584,12 @@ class LavaSim {
         }
     }
 
-    /** A shape (with or without its light shield) under the finger, or null. */
+    /** A shape under the finger, or null. */
     fun shapeAt(pos: Offset): ShapeBlob? {
         for (s in shapes.asReversed()) {
             if (s.dissolved) continue
-            if (s.shield > 0f && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR + 8f * density) return s
+            // a twinkling shape is easy to catch: its little stars count too
+            if (s.twinkle > 0f && hypot(s.x - pos.x, s.y - pos.y) < s.reach * s.scale * 1.15f + 8f * density) return s
             val hit = s.parts.any { pt ->
                 hypot(s.partX(pt) - pos.x, s.partY(pt) - pos.y) < pt[2] * s.scale * 1.3f + 14f * density
             }
@@ -552,26 +598,13 @@ class LavaSim {
         return null
     }
 
-    /** Touching the light shield: the shape runs away from the finger. */
-    fun scare(s: ShapeBlob, from: Offset) {
-        val m = min(w, h)
-        val dx = s.x - from.x
-        val dy = s.y - from.y
-        val d = hypot(dx, dy).coerceAtLeast(1f)
-        val sp = m * rnd(2.2f, 3.4f)
-        s.vx = dx / d * sp
-        s.vy = dy / d * sp
-        s.spin += rnd(-7f, 7f)
-        listener?.invoke(Haptic.SMALL)
-    }
-
     // Grabbing a shape: it follows the finger and is thrown with the finger's speed.
     // [grab] returns where the finger holds it (relative to its middle).
     fun grab(s: ShapeBlob, pos: Offset): Offset {
         s.held = true
         s.vx = 0f
         s.vy = 0f
-        listener?.invoke(Haptic.SMALL)
+        if (s.twinkle > 0f) celebrate(s) else listener?.invoke(Haptic.SMALL)
         return Offset(pos.x - s.x, pos.y - s.y)
     }
 
@@ -649,12 +682,22 @@ class LavaSim {
                 iter.remove()
                 continue
             }
-            p.vy -= m * 0.1f * dt // buoyancy: droplets float up
+            if (p.gen == -1) p.vy += m * 0.35f * dt // confetti falls softly
+            else p.vy -= m * 0.1f * dt // buoyancy: droplets float up
             p.vx += sin(t * 3f + p.wobble) * m * 0.04f * dt
+            p.vx += tiltX * m * 0.9f * dt
+            p.vy += tiltY * m * 0.9f * dt
             p.vx *= d
             p.vy *= d
             p.x += p.vx * dt
             p.y += p.vy * dt
+            // little droplets bounce softly off the edges too
+            if (wallsOff <= 0f) {
+                if (p.x < p.r && p.vx < 0f) p.vx = -p.vx * 0.55f
+                if (p.x > w - p.r && p.vx > 0f) p.vx = -p.vx * 0.55f
+                if (p.y < p.r && p.vy < 0f) p.vy = -p.vy * 0.55f
+                if (p.y > h - p.r && p.vy > 0f) p.vy = -p.vy * 0.55f
+            }
         }
     }
 
@@ -662,12 +705,16 @@ class LavaSim {
         // funny shapes and drawings pop too
         for (s in shapes) {
             if (s.dissolved) continue
-            if (s.shield > 0f && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR + 8f * density) {
-                scare(s, pos)
+            if (s.twinkle > 0f && hypot(s.x - pos.x, s.y - pos.y) < s.reach * s.scale * 1.15f + 8f * density) {
+                celebrate(s)
                 return
             }
             val hitShape = s.parts.any { pt ->
                 hypot(s.partX(pt) - pos.x, s.partY(pt) - pos.y) < pt[2] * s.scale * 1.3f + 10f * density
+            }
+            if (hitShape && s.joy > 0f) {
+                celebrate(s) // still happy: one more jump
+                return
             }
             if (hitShape) {
                 s.age = max(s.age, s.life - 1.2f)
@@ -827,9 +874,6 @@ class LavaSim {
 
     /** Finger pushes nearby blobs and leaves a few droplets behind. */
     fun drag(pos: Offset, delta: Offset) {
-        for (s in shapes) {
-            if (s.shield > 0f && !s.held && hypot(s.x - pos.x, s.y - pos.y) < s.shieldR) scare(s, pos)
-        }
         for (b in blobs) {
             if (!b.alive) continue
             val reach = b.r * b.grow * 1.3f
@@ -936,7 +980,7 @@ class LavaSim {
             floatArrayOf((p.x - cx) / unit, (p.y - cy) / unit, r)
         }
         // drawn as a smooth glowing line (a new line starts where the points jump)
-        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 14f, formTime = 0.25f,
+        shapes += ShapeBlob(parts, cx, cy, unit, rnd(-15f, 15f), life = 14f, formTime = 0.6f,
             lineGap = 7f * density * stride0 * 2.5f / unit)
         // remember it: the night light will draw it again in the background for a while
         val stride = (parts.size / 80).coerceAtLeast(1)

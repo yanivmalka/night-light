@@ -278,10 +278,18 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
     BackHandler(enabled = !controlsVisible) { controlsVisible = true }
 
     // Shake the phone: lava, clouds and sparkles roll off the screen
-    DisposableEffect(shakeOn) {
+    // Tilting the phone: bubbles roll slowly to the lower side (only while it's being tilted —
+    // a phone standing still at any angle stays calm)
+    val tiltOn = mode == Mode.LAVA
+    DisposableEffect(shakeOn, tiltOn) {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as? android.hardware.SensorManager
         val acc = sm?.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
         var lastShake = 0L
+        var gx = Float.NaN
+        var gy = 0f
+        var baseX = 0f
+        var baseY = 0f
+        var lastNs = 0L
         val listener = object : android.hardware.SensorEventListener {
             override fun onSensorChanged(e: android.hardware.SensorEvent) {
                 val ax = e.values[0]
@@ -290,6 +298,27 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                 val g = kotlin.math.sqrt(ax * ax + ay * ay + az * az)
                 val extra = g - 9.81f
                 val now = android.os.SystemClock.uptimeMillis()
+                if (tiltOn) {
+                    val dtS = if (lastNs == 0L) 0f else ((e.timestamp - lastNs) / 1e9f).coerceIn(0f, 0.2f)
+                    lastNs = e.timestamp
+                    if (gx.isNaN()) {
+                        gx = ax; gy = ay; baseX = ax; baseY = ay
+                    } else if (kotlin.math.abs(extra) < 3f) {
+                        // smooth gravity, and a baseline that slowly follows it (about 5 seconds)
+                        val f = 1f - kotlin.math.exp(-dtS * 8f)
+                        gx += (ax - gx) * f
+                        gy += (ay - gy) * f
+                        val fb = 1f - kotlin.math.exp(-dtS / 5f)
+                        baseX += (gx - baseX) * fb
+                        baseY += (gy - baseY) * fb
+                    }
+                    fun dead(v: Float) = if (kotlin.math.abs(v) < 0.04f) 0f else (v - 0.04f * kotlin.math.sign(v))
+                    // screen x is opposite to the sensor's x; screen y goes down like the sensor's y
+                    val tx = dead(-(gx - baseX) / 9.81f).coerceIn(-0.8f, 0.8f)
+                    val ty = dead((gy - baseY) / 9.81f).coerceIn(-0.8f, 0.8f)
+                    lavaSim.tilt(tx, ty)
+                }
+                if (!shakeOn) return
                 if (extra > 11f && now - lastShake > 450L) {
                     lastShake = now
                     // content keeps moving the other way (inertia): screen x = -ax, screen y = +ay
@@ -309,8 +338,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
 
             override fun onAccuracyChanged(s: android.hardware.Sensor?, a: Int) {}
         }
-        if (shakeOn && acc != null) sm?.registerListener(listener, acc, android.hardware.SensorManager.SENSOR_DELAY_GAME)
-        onDispose { sm?.unregisterListener(listener) }
+        if ((shakeOn || tiltOn) && acc != null) sm?.registerListener(listener, acc, android.hardware.SensorManager.SENSOR_DELAY_GAME)
+        onDispose {
+            sm?.unregisterListener(listener)
+            lavaSim.tilt(0f, 0f)
+        }
     }
 
     var checkNonce by remember { mutableStateOf(0) }
@@ -532,9 +564,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                     else -> {}
                 }
                 prevBass = bass
-                // light shields chase creatures away and punch holes in clouds
+                // a creature's light shield pushes the lava away
                 if (mode == Mode.LAVA) {
-                    for (sh in lavaSim.shapes) if (sh.shield > 0f) worldSim.repel(sh.x, sh.y, sh.shieldR, dt)
                     for (sw in worldSim.swimmers) if (sw.shield > 0f) lavaSim.repelAt(sw.x, sw.y, sw.shieldR, dt)
                     // now and then the wind blows
                     lavaSim.wind(worldSim.windForce, dt)
@@ -583,15 +614,11 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         if (lava) {
                             val sh = lavaSim.shapeAt(f.p0)
                             if (sh != null && !sh.held) {
-                                if (sh.shield > 0f) {
-                                    lavaSim.scare(sh, f.p0) // its light shield chases the finger away
-                                    f.kind = Finger.DONE
-                                } else {
-                                    f.shape = sh
-                                    f.grabOff = lavaSim.grab(sh, f.p0)
-                                    lavaSim.moveGrab(sh, pos, f.grabOff)
-                                    f.kind = Finger.SHAPE
-                                }
+                                // caught! (a twinkling shape jumps with joy)
+                                f.shape = sh
+                                f.grabOff = lavaSim.grab(sh, f.p0)
+                                lavaSim.moveGrab(sh, pos, f.grabOff)
+                                f.kind = Finger.SHAPE
                                 return
                             }
                             val cr = worldSim.swimmerAt(f.p0, 12.dp.toPx())
@@ -636,14 +663,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                         if ((pos - f.p0).getDistance() > slop * 2f) f.moved = true
                         when (f.kind) {
                             Finger.PENDING -> if ((pos - f.p0).getDistance() > slop) decide(f, id, pos, held = false)
-                            Finger.SHAPE -> f.shape?.let { sh ->
-                                lavaSim.moveGrab(sh, pos, f.grabOff)
-                                if (sh.shield > 0f) {
-                                    val v = f.vel.calculateVelocity()
-                                    lavaSim.release(sh, v.x, v.y, f.grabOff)
-                                    f.kind = Finger.DONE
-                                }
-                            }
+                            Finger.SHAPE -> f.shape?.let { sh -> lavaSim.moveGrab(sh, pos, f.grabOff) }
                             Finger.CREATURE -> f.creature?.let { worldSim.moveSwimmer(it, pos - f.last) }
                             Finger.CITY -> worldSim.dragCity(pos.x - f.last.x)
                             Finger.DRAW -> if (lava) lavaSim.moveDraw(f.id, pos) else sparkleSim.drawAt(pos)
@@ -666,7 +686,13 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit) 
                                 val creatureTap = if (lava) {
                                     if (worldSim.touchGlow(p0, 10.dp.toPx())) 3 else worldSim.tapCreature(p0, 8.dp.toPx())
                                 } else 0
-                                if (creatureTap != 0) {
+                                // something in the city (a person, a tree, a crane...): it lights up so you can see what it is
+                                val cityLight = creatureTap == 0 && lava && worldOn && lavaSim.shapeAt(p0) == null &&
+                                    worldSim.lightAt(p0, 10.dp.toPx())
+                                if (cityLight) {
+                                    tapMemo.at = 0L
+                                    feedback(Haptic.CREATE)
+                                } else if (creatureTap != 0) {
                                     tapMemo.at = 0L
                                     when (creatureTap) {
                                         2 -> lavaSim.burstParts(worldSim.lastPopped)
