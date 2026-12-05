@@ -53,13 +53,13 @@ class Haptics(context: Context) {
                 -1,
             )
             Haptic.BLOOPS -> VibrationEffect.createWaveform(
-                longArrayOf(0, 12, 70, 12, 70, 12, 70, 12),
-                intArrayOf(0, amp(0.35f), 0, amp(0.45f), 0, amp(0.55f), 0, amp(0.65f)),
+                longArrayOf(0, 10, 90, 10, 90, 10),
+                intArrayOf(0, amp(0.2f), 0, amp(0.25f), 0, amp(0.3f)),
                 -1,
             )
             Haptic.BANG -> VibrationEffect.createWaveform(
-                longArrayOf(0, 35, 25, 60, 30, 40),
-                intArrayOf(0, amp(1f), 0, amp(0.7f), 0, amp(0.3f)),
+                longArrayOf(0, 25, 40, 30),
+                intArrayOf(0, amp(0.5f), 0, amp(0.25f)),
                 -1,
             )
         }

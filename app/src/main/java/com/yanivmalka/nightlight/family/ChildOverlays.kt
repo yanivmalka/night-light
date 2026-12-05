@@ -3,6 +3,9 @@ package com.yanivmalka.nightlight.family
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -20,7 +23,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,17 +62,82 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import com.yanivmalka.nightlight.Projector
+import com.yanivmalka.nightlight.TextBudget
 import java.util.UUID
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** Family photos chosen by the parent, copied (downscaled) into the app's private storage. */
+/** Family photos and videos chosen by the parent, copied into the app's private storage. */
 object Photos {
     private val cache = HashMap<String, ImageBitmap>()
+    private val thumbs = HashMap<String, ImageBitmap>()
 
     private fun dir(context: Context) = File(context.filesDir, "photos").apply { mkdirs() }
 
-    /** copies a picked photo into the app; returns the stored file name or null */
+    fun file(context: Context, name: String) = File(dir(context), name)
+
+    fun isVideo(name: String) = name.endsWith(".mp4")
+
+    /** copies a picked photo or video into the app; returns the stored file name or null */
+    fun importMedia(context: Context, uri: Uri): String? {
+        val type = runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: ""
+        return if (type.startsWith("video")) importVideo(context, uri) else importPhoto(context, uri)
+    }
+
+    private fun importVideo(context: Context, uri: Uri): String? = runCatching {
+        val len = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        if (len > 300L * 1024 * 1024) return null // very long videos are not copied
+        val name = UUID.randomUUID().toString() + ".mp4"
+        val f = File(dir(context), name)
+        context.contentResolver.openInputStream(uri)?.use { inp -> f.outputStream().use { inp.copyTo(it) } } ?: return null
+        name
+    }.getOrNull()
+
+    /** The way the camera held the phone (EXIF), so the picture is stored the right way up. */
+    private fun orientation(context: Context, uri: Uri): Int {
+        val exif = runCatching {
+            context.contentResolver.openInputStream(uri)?.use {
+                ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+        if (exif != ExifInterface.ORIENTATION_NORMAL && exif != ExifInterface.ORIENTATION_UNDEFINED) return exif
+        // some galleries keep the rotation in the media database instead
+        val deg = runCatching {
+            context.contentResolver.query(uri, arrayOf("orientation"), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getInt(0) else 0
+            }
+        }.getOrNull() ?: 0
+        return when ((deg % 360 + 360) % 360) {
+            90 -> ExifInterface.ORIENTATION_ROTATE_90
+            180 -> ExifInterface.ORIENTATION_ROTATE_180
+            270 -> ExifInterface.ORIENTATION_ROTATE_270
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
+    }
+
+    private fun orient(bmp: Bitmap, o: Int): Bitmap {
+        val m = Matrix()
+        when (o) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.setRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.setRotate(-90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(-90f)
+            else -> return bmp
+        }
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+    }
+
+    private fun save(context: Context, bmp: Bitmap): String {
+        val name = UUID.randomUUID().toString() + ".jpg"
+        File(dir(context), name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+        return name
+    }
+
+    /** copies a picked photo into the app (downscaled, the right way up); returns the stored file name or null */
     fun importPhoto(context: Context, uri: Uri): String? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -76,25 +146,49 @@ object Photos {
         val bmp = context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
         } ?: return null
-        val name = UUID.randomUUID().toString() + ".jpg"
-        File(dir(context), name).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
-        name
+        save(context, orient(bmp, orientation(context, uri)))
+    }.getOrNull()
+
+    /** Turns a stored photo a quarter turn clockwise; returns the new file name (or null). */
+    fun rotate(context: Context, name: String): String? = runCatching {
+        val bmp = BitmapFactory.decodeFile(File(dir(context), name).path) ?: return null
+        val out = save(context, orient(bmp, ExifInterface.ORIENTATION_ROTATE_90))
+        delete(context, name)
+        out
     }.getOrNull()
 
     fun delete(context: Context, name: String) {
         cache.remove(name)
+        thumbs.remove(name)
         File(dir(context), name).delete()
     }
 
     fun load(context: Context, name: String): ImageBitmap? = cache[name] ?: runCatching {
         BitmapFactory.decodeFile(File(dir(context), name).path)?.asImageBitmap()
     }.getOrNull()?.also { cache[name] = it }
+
+    /** A small picture for the parent's list (a video's first frame). */
+    fun thumbnail(context: Context, name: String): ImageBitmap? {
+        if (!isVideo(name)) return load(context, name)
+        return thumbs[name] ?: runCatching {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(File(dir(context), name).path)
+                r.getFrameAtTime(0)?.let { f ->
+                    val k = 160f / maxOf(f.width, f.height)
+                    Bitmap.createScaledBitmap(f, (f.width * k).toInt().coerceAtLeast(1), (f.height * k).toInt().coerceAtLeast(1), true)
+                }
+            } finally {
+                r.release()
+            }
+        }.getOrNull()?.asImageBitmap()?.also { thumbs[name] = it }
+    }
 }
 
 /**
  * Everything the parent layer adds on top of the child's lava world:
- * gentle letters/numbers/objects, projected family photos, and catchable stars.
- * Touches pass through to the world except on a star.
+ * gentle letters/numbers/exercises, projected family photos and videos, and catchable stars.
+ * Touches pass through to the world except on a star or on an exercise.
  *
  * @param calm 0..1 — 1 = awake and playing, 0 = falling asleep (everything fades away)
  * @param sleeping true while the sleep timer runs: no stars then
@@ -106,23 +200,41 @@ fun ChildLayer(child: ChildProfile, calm: Float, sleeping: Boolean, onStar: () -
         val w = maxWidth
         val h = maxHeight
         if (child.featureOn(ChallengesFeature)) ChallengeFloat(child, w, h, calm)
-        if (child.featureOn(ProjectionFeature) && child.photos.isNotEmpty()) ProjectionFloat(context, child, w, h, calm)
+        if (child.featureOn(ProjectionFeature) && child.photos.isNotEmpty()) ProjectionTimeline(context, child, calm)
         if (child.featureOn(StarsFeature) && !sleeping && child.starsPerNight > 0) StarFloat(child, w, h, calm, onStar)
     }
 }
 
-/** One item at a time rises slowly through the lava, glows, and fades. */
+/**
+ * One item at a time rises slowly through the lava, glows, and fades.
+ * An exercise ("2 + 3 = ?") shows its answer when touched, or by itself after a few seconds —
+ * enough time for the child to notice it, think, and touch.
+ */
 @Composable
 private fun ChallengeFloat(child: ChildProfile, w: Dp, h: Dp, calm: Float) {
-    var item by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var item by remember { mutableStateOf<ChallengeItem?>(null) }
+    var revealed by remember { mutableStateOf(false) }
     var p by remember { mutableFloatStateOf(0f) } // 0..1 life of the item
     var x by remember { mutableFloatStateOf(0.5f) }
     LaunchedEffect(child.id, child.challenges, child.birthYear, child.birthMonth, child.ageYears) {
         delay(6_000)
         while (isActive) {
-            item = ChallengeContent.next(child)
+            // one text on the screen at a time (sometimes two): wait while the sky has a message
+            if (TextBudget.sky >= 2 || (TextBudget.sky == 1 && Random.nextFloat() > 0.3f)) {
+                delay(4_000)
+                continue
+            }
+            val next = ChallengeContent.next(child)
+            if (next == null) {
+                delay(10_000)
+                continue
+            }
+            item = next
+            revealed = false
+            TextBudget.challenge = true
             x = 0.2f + Random.nextFloat() * 0.6f
-            val life = 11f
+            val life = if (next.answer != null) 16f else 11f
+            val revealAt = 7f
             var t = 0f
             var last = withFrameNanos { it }
             while (t < life && isActive) {
@@ -130,39 +242,51 @@ private fun ChallengeFloat(child: ChildProfile, w: Dp, h: Dp, calm: Float) {
                     t += ((now - last) / 1e9f).coerceIn(0f, 0.05f)
                     last = now
                     p = t / life
+                    if (next.answer != null && !revealed && t >= revealAt) revealed = true
                 }
             }
             item = null
+            TextBudget.challenge = false
             delay((9_000 + Random.nextInt(8_000)).toLong())
         }
     }
+    DisposableEffect(Unit) { onDispose { TextBudget.challenge = false } }
     val cur = item ?: return
     val alpha = (sin(Math.PI * p).toFloat() * 0.85f * calm).coerceIn(0f, 1f)
     if (alpha <= 0.01f) return
+    val text = if (revealed && cur.answer != null) cur.answer else cur.text
     Column(
         Modifier
-            .offset(x = w * x - 70.dp, y = h * (0.75f - 0.35f * p) - 60.dp)
-            .size(140.dp, 120.dp)
-            .graphicsLayer { this.alpha = alpha },
+            .offset(x = w * x - 90.dp, y = h * (0.75f - 0.35f * p) - 60.dp)
+            .size(180.dp, 120.dp)
+            .graphicsLayer { this.alpha = alpha }
+            .then(
+                if (cur.answer != null && !revealed) Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { revealed = true } else Modifier
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            cur.first,
-            color = Color(0xFFFFF3D6),
-            fontSize = if (cur.first.length <= 2) 64.sp else if (cur.first.length <= 6) 40.sp else 30.sp,
+            text,
+            color = if (revealed && cur.answer != null) Color(0xFFFFE08A) else Color(0xFFFFF3D6),
+            fontSize = if (text.length <= 2) 64.sp else if (text.length <= 6) 40.sp else 30.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
         )
-        if (cur.second.isNotEmpty()) Text(cur.second, color = Color(0xCCFFE6B0), fontSize = 20.sp, maxLines = 1)
+        if (cur.caption.isNotEmpty()) Text(cur.caption, color = Color(0xCCFFE6B0), fontSize = 20.sp, maxLines = 1)
     }
 }
 
-/** A family photo appears softly inside a bubble / on a cloud / in the moon and drifts. */
+/**
+ * The order and timing of the projected photos and videos. It only decides WHAT the projector
+ * shows and how strongly; the main canvas paints it onto the clouds and bubbles ([Projector]).
+ */
 @Composable
-private fun ProjectionFloat(context: Context, child: ChildProfile, w: Dp, h: Dp, calm: Float) {
-    var photo by remember { mutableStateOf<ImageBitmap?>(null) }
-    var p by remember { mutableFloatStateOf(0f) }
-    var x by remember { mutableFloatStateOf(0.5f) }
+private fun ProjectionTimeline(context: Context, child: ChildProfile, calm: Float) {
+    val calmNow by rememberUpdatedState(calm)
+    DisposableEffect(Unit) { onDispose { Projector.clear() } }
     LaunchedEffect(child.id, child.photos) {
         delay(15_000)
         var index = 0
@@ -170,102 +294,29 @@ private fun ProjectionFloat(context: Context, child: ChildProfile, w: Dp, h: Dp,
             if (child.photos.isEmpty()) break
             val name = child.photos[index % child.photos.size]
             index++
-            photo = withContext(Dispatchers.IO) { Photos.load(context, name) }
-            x = 0.25f + Random.nextFloat() * 0.5f
-            val life = 16f
+            val video = Photos.isVideo(name)
+            Projector.videoEnded = false
+            if (video) {
+                Projector.image = null
+                Projector.videoFile = Photos.file(context, name)
+            } else {
+                Projector.image = withContext(Dispatchers.IO) { Photos.load(context, name) }
+            }
+            // a photo stays 16 seconds; a video plays to its end (at most a minute)
+            var life = if (video) 60f else 16f
             var t = 0f
             var last = withFrameNanos { it }
             while (t < life && isActive) {
                 withFrameNanos { now ->
                     t += ((now - last) / 1e9f).coerceIn(0f, 0.05f)
                     last = now
-                    p = t / life
+                    if (video && Projector.videoEnded && life > t + 2.5f) life = t + 2.5f
+                    val fade = minOf(1f, t / 2.5f, (life - t) / 2.5f).coerceIn(0f, 1f)
+                    Projector.alpha = fade * calmNow
                 }
             }
-            photo = null
+            Projector.clear()
             delay((25_000 + Random.nextInt(20_000)).toLong())
-        }
-    }
-    val img = photo ?: return
-    val alpha = (sin(Math.PI * p).toFloat() * calm).coerceIn(0f, 1f)
-    if (alpha <= 0.01f) return
-    val style = child.projection
-    val px = x + sin(p * 6f) * 0.03f
-    val py = when (style) {
-        ProjectionStyle.CLOUD -> 0.16f + 0.04f * p
-        ProjectionStyle.MOON -> 0.13f
-        ProjectionStyle.BUBBLE -> 0.62f - 0.3f * p
-    }
-    val wobble = sin(p * 5f) * 7f
-    // Like a projector: a faint beam of light rises from below, and the photo is painted
-    // ONTO the shape (cloud / bubble / moon) — soft edges, no frame, part of the world.
-    Canvas(Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha }) {
-        val unit = minOf(size.width, size.height) * 0.42f
-        val cx = size.width * px
-        val cy = size.height * py
-        val sw = if (style == ProjectionStyle.CLOUD) unit * 1.45f else unit
-        val sh = unit
-        val left = cx - sw / 2f
-        val top = cy - sh / 2f
-        val tint = when (style) {
-            ProjectionStyle.CLOUD -> Color(0xFFFFF4E6)
-            ProjectionStyle.MOON -> Color(0xFFFFE6A0)
-            ProjectionStyle.BUBBLE -> Color(0xFFCDEBFF)
-        }
-        // puffs that make the shape: (x, y, r) as fractions of the shape box
-        val puffs: List<FloatArray> = when (style) {
-            ProjectionStyle.CLOUD -> listOf(
-                floatArrayOf(0.30f, 0.58f, 0.25f), floatArrayOf(0.50f, 0.42f, 0.30f), floatArrayOf(0.70f, 0.55f, 0.25f),
-                floatArrayOf(0.50f, 0.66f, 0.26f), floatArrayOf(0.15f, 0.68f, 0.16f), floatArrayOf(0.86f, 0.68f, 0.15f),
-            )
-            else -> listOf(floatArrayOf(0.5f, 0.5f, 0.5f))
-        }
-        fun puffCenter(f: FloatArray) = Offset(left + f[0] * sw, top + f[1] * sh)
-        fun puffR(f: FloatArray) = f[2] * sw.coerceAtMost(sh * 1.45f) * (if (style == ProjectionStyle.CLOUD) 0.72f else 1f)
-
-        // 1. the projector's beam, from the bottom of the screen to the shape
-        val beam = Path().apply {
-            moveTo(size.width * 0.5f - 12f, size.height)
-            lineTo(size.width * 0.5f + 12f, size.height)
-            lineTo(cx + sw * 0.45f, cy + sh * 0.2f)
-            lineTo(cx - sw * 0.45f, cy + sh * 0.2f)
-            close()
-        }
-        drawPath(beam, Brush.verticalGradient(listOf(tint.copy(alpha = 0.10f), tint.copy(alpha = 0.0f)), startY = cy, endY = size.height))
-
-        // 2. the surface the light falls on
-        puffs.forEach { f ->
-            val r = puffR(f) * 1.08f
-            drawCircle(Brush.radialGradient(listOf(tint.copy(alpha = 0.22f), Color.Transparent), puffCenter(f), r), r, puffCenter(f))
-        }
-
-        // 3. the photo, masked by the shape with soft edges
-        val layer = Rect(0f, 0f, size.width, size.height)
-        drawIntoCanvas { canvas ->
-            canvas.saveLayer(layer, Paint())
-            puffs.forEach { f ->
-                val r = puffR(f)
-                drawCircle(Brush.radialGradient(0.55f to Color.Black, 1f to Color.Transparent, center = puffCenter(f), radius = r), r, puffCenter(f))
-            }
-            // center-crop the photo into the shape box
-            val ar = sw / sh
-            val iw = img.width.toFloat()
-            val ih = img.height.toFloat()
-            val (srcW, srcH) = if (iw / ih > ar) (ih * ar) to ih else iw to (iw / ar)
-            withTransform({ rotate(wobble * 0.3f, Offset(cx, cy)) }) {
-                drawImage(
-                    img,
-                    srcOffset = IntOffset(((iw - srcW) / 2f).toInt(), ((ih - srcH) / 2f).toInt()),
-                    srcSize = IntSize(srcW.toInt().coerceAtLeast(1), srcH.toInt().coerceAtLeast(1)),
-                    dstOffset = IntOffset(left.toInt(), top.toInt()),
-                    dstSize = IntSize(sw.toInt(), sh.toInt()),
-                    alpha = 0.85f,
-                    blendMode = BlendMode.SrcIn,
-                )
-            }
-            // a warm wash of projector light over the picture
-            drawRect(tint.copy(alpha = 0.18f), Offset(left, top), Size(sw, sh), blendMode = BlendMode.SrcAtop)
-            canvas.restore()
         }
     }
 }

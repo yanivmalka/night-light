@@ -18,26 +18,20 @@ sealed class KidFeature(
 )
 
 object ChallengesFeature : KidFeature(
-    "challenges", "✨ אותיות, מספרים וחפצים",
-    "מוצגים בעדינות בתוך העולם, תמיד עם התשובה — לחזק את מה שהילד כבר יודע.",
+    "challenges", "✨ אותיות, מספרים ותרגילים",
+    "מוצגים בעדינות בתוך העולם. בתרגיל התשובה מופיעה בנגיעה, או לבד אחרי כמה שניות.",
     defaultOn = true,
 )
 
 object ProjectionFeature : KidFeature(
     "projection", "🖼 תמונות משפחתיות בעולם הדמיון",
-    "תמונות שבחרתם מוקרנות בעדינות בתוך בועה, ענן או ירח.",
+    "תמונות וסרטונים שבחרתם מוקרנים כמו ממקרן — ונראים רק על מה שהאור פוגש: עננים, בועות לבה וחיות.",
     defaultOn = true,
 )
 
 object StarsFeature : KidFeature(
     "stars", "⭐ כוכבים לתפוס",
     "לפני השינה בלבד: כוכב עובר מדי פעם, ומי שתופס אותו מקבל משהו שהוא אוהב.",
-    defaultOn = true,
-)
-
-object MelodyFeature : KidFeature(
-    "melody", "🎼 ניגונים ושירי ילדים",
-    "מנגינות מוכרות שהאפליקציה מנגנת בעצמה מתווים, בצלילים עדינים.",
     defaultOn = true,
 )
 
@@ -48,5 +42,5 @@ object ActivityFeature : KidFeature(
 )
 
 object Features {
-    val all: List<KidFeature> = listOf(ChallengesFeature, ProjectionFeature, StarsFeature, MelodyFeature, ActivityFeature)
+    val all: List<KidFeature> = listOf(ChallengesFeature, ProjectionFeature, StarsFeature, ActivityFeature)
 }

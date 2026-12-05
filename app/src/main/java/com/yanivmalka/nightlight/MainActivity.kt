@@ -88,8 +88,6 @@ import kotlin.math.sin
 import com.yanivmalka.nightlight.family.ChildLayer
 import com.yanivmalka.nightlight.family.FamilyStore
 import com.yanivmalka.nightlight.family.KidActivity
-import com.yanivmalka.nightlight.family.MelodyFeature
-import com.yanivmalka.nightlight.family.Melodies
 import com.yanivmalka.nightlight.family.ParentPanel
 import com.yanivmalka.nightlight.family.PinPad
 
@@ -163,6 +161,9 @@ private val presetColors = listOf(
 
 private val sleepOptions = listOf(0, 5, 15, 30, 60, 90)
 
+/** The menu's tabs: look, play, sounds, words, sleep, and the parents' / system settings. */
+private val MENU_TABS = listOf("🎨 תצוגה", "🫧 משחק", "🎵 צלילים", "💬 מילים", "😴 שינה", "⚙️ הורים ומערכת")
+
 /** Palettes for the automatic color mode: (hue, saturation). */
 private val calmPalette = listOf(
     floatArrayOf(30f, 0.85f), floatArrayOf(40f, 0.7f), floatArrayOf(270f, 0.6f), floatArrayOf(225f, 0.65f),
@@ -218,6 +219,9 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
     var remainingSec by remember { mutableLongStateOf(0L) }
     var fade by remember { mutableFloatStateOf(1f) }
     var controlsVisible by remember { mutableStateOf(!FamilyStore.family.isSetUp) }
+    // the menu's open tab (remembered between visits)
+    var menuTab by remember { mutableStateOf(prefs.getInt("menuTab", 0).coerceIn(0, MENU_TABS.size - 1)) }
+    LaunchedEffect(menuTab) { prefs.edit().putInt("menuTab", menuTab).apply() }
     // Parent layer: the menu is behind the parent code once a family is set up
     val family = FamilyStore.family
     val child = family.activeChild
@@ -474,7 +478,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
             delay(15_000)
         }
     }
-    SoundEngine.melody = child?.takeIf { it.featureOn(MelodyFeature) }?.let { Melodies.byId(it.melody)?.notes }
+    SoundEngine.melody = null
     SoundEngine.musicOn = musicOn
     SoundEngine.musicVol = musicVol
     SoundEngine.instrument = instrument
@@ -848,6 +852,8 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
                 }
             }
     ) {
+        // plays a projected family video (hidden under the canvas; its frames are painted onto the clouds)
+        ProjectorVideoSurface()
         Canvas(Modifier.fillMaxSize()) {
             @Suppress("UNUSED_VARIABLE") val tick = frame // redraw every frame
             val t = animT
@@ -861,6 +867,7 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
                     lavaSim.ensure(size.width, size.height, density)
                     worldSim.ensure(size.width, size.height, density)
                     drawLava(lavaSim, c, musicBass, worldSim, 0f)
+                    drawProjection(lavaSim, worldSim)
                 }
                 Mode.SPARKLE -> {
                     sparkleSim.ensure(size.width, size.height, density)
@@ -946,11 +953,10 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 520.dp)
+                    .heightIn(max = 560.dp)
                     .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                     .background(Color(0xE6101018))
                     .pointerInput(Unit) { detectTapGestures { /* swallow taps */ } }
-                    .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(horizontal = 18.dp, vertical = 14.dp)
             ) {
@@ -979,302 +985,358 @@ fun NightLightScreen(setScreenBrightness: (Float) -> Unit, onSleep: () -> Unit, 
                     )
                 }
 
-                Row(Modifier.padding(top = 10.dp)) {
-                    Chip(if (family.isSetUp) "👨‍👩‍👧 אזור הורים" + (child?.let { " · ${it.avatar} ${it.name}" } ?: "") else "👨‍👩‍👧 הקמת אזור הורים", selected = false) {
-                        showParent = true
+                // tabs on top: every kind of setting in its own place
+                Row(
+                    Modifier
+                        .padding(top = 12.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MENU_TABS.forEachIndexed { i, label ->
+                        TabChip(label, selected = menuTab == i) { menuTab = i }
                     }
                 }
+                Box(
+                    Modifier
+                        .padding(top = 8.dp)
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Color(0x22FFFFFF))
+                )
 
-                SectionTitle("מצב")
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
                 ) {
-                    Mode.values().forEach { m ->
-                        Chip(m.label, selected = m == mode) {
-                            mode = m
-                            if (m == Mode.MUSIC && !hasMic) {
-                                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    when (menuTab) {
+                        0 -> {
+                        SectionTitle("מצב")
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Mode.values().forEach { m ->
+                                Chip(m.label, selected = m == mode) {
+                                    mode = m
+                                    if (m == Mode.MUSIC && !hasMic) {
+                                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                if (mode != Mode.MUSIC) {
-                    Row(Modifier.padding(top = 10.dp)) {
-                        Chip(if (musicReact) "♪ מגיב למוזיקה: פועל" else "♪ מגיב למוזיקה: כבוי", selected = musicReact) {
-                            musicReact = !musicReact
-                            if (musicReact && !hasMic) micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        if (mode != Mode.MUSIC) {
+                            Row(Modifier.padding(top = 10.dp)) {
+                                Chip(if (musicReact) "♪ מגיב למוזיקה: פועל" else "♪ מגיב למוזיקה: כבוי", selected = musicReact) {
+                                    musicReact = !musicReact
+                                    if (musicReact && !hasMic) micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
                         }
-                    }
-                }
-                if ((mode == Mode.MUSIC || musicReact) && !hasMic) {
-                    Text(
-                        "תגובה למוזיקה צריכה הרשאת מיקרופון כדי לשמוע את המוזיקה בחדר. הקש כאן לאישור.",
-                        color = Color(0xFFFFC46B),
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .padding(top = 6.dp)
-                            .clickable { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                    )
-                }
-
-                if (mode != Mode.RAINBOW) {
-                    SectionTitle("צבע")
-                    Row(Modifier.padding(bottom = 10.dp)) {
-                        Chip("🎲 אקראי לפי אווירה", selected = autoColor) { autoColor = !autoColor }
-                    }
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        presetColors.forEach { c ->
-                            Box(
-                                Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(c)
-                                    .border(
-                                        width = if (!autoColor && c.toArgb() == color.toArgb()) 3.dp else 1.dp,
-                                        color = if (!autoColor && c.toArgb() == color.toArgb()) Color.White else Color(0x55FFFFFF),
-                                        shape = CircleShape,
-                                    )
-                                    .clickable {
-                                        color = c
-                                        autoColor = false
-                                    }
+                        if ((mode == Mode.MUSIC || musicReact) && !hasMic) {
+                            Text(
+                                "תגובה למוזיקה צריכה הרשאת מיקרופון כדי לשמוע את המוזיקה בחדר. הקש כאן לאישור.",
+                                color = Color(0xFFFFC46B),
+                                fontSize = 13.sp,
+                                modifier = Modifier
+                                    .padding(top = 6.dp)
+                                    .clickable { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                             )
                         }
-                    }
-                    val hsv = color.toHsv()
-                    if (!autoColor) LabeledSlider(
-                        label = "גוון",
-                        value = hsv[0],
-                        range = 0f..359f,
-                        valueText = "",
-                    ) { h -> color = Color.hsv(h, if (hsv[1] < 0.3f) 0.85f else hsv[1], 1f) }
-                    if (!autoColor) LabeledSlider(
-                        label = "רוויה",
-                        value = hsv[1],
-                        range = 0f..1f,
-                        valueText = "",
-                    ) { s -> color = Color.hsv(hsv[0], s, 1f) }
-                }
 
-                LabeledSlider(
-                    label = "עוצמת אור",
-                    value = brightness,
-                    range = 0f..1f,
-                    valueText = "${(brightness * 100).toInt()}%",
-                ) { brightness = it }
+                        if (mode != Mode.RAINBOW) {
+                            SectionTitle("צבע")
+                            Row(Modifier.padding(bottom = 10.dp)) {
+                                Chip("🎲 אקראי לפי אווירה", selected = autoColor) { autoColor = !autoColor }
+                            }
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                presetColors.forEach { c ->
+                                    Box(
+                                        Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(c)
+                                            .border(
+                                                width = if (!autoColor && c.toArgb() == color.toArgb()) 3.dp else 1.dp,
+                                                color = if (!autoColor && c.toArgb() == color.toArgb()) Color.White else Color(0x55FFFFFF),
+                                                shape = CircleShape,
+                                            )
+                                            .clickable {
+                                                color = c
+                                                autoColor = false
+                                            }
+                                    )
+                                }
+                            }
+                            val hsv = color.toHsv()
+                            if (!autoColor) LabeledSlider(
+                                label = "גוון",
+                                value = hsv[0],
+                                range = 0f..359f,
+                                valueText = "",
+                            ) { h -> color = Color.hsv(h, if (hsv[1] < 0.3f) 0.85f else hsv[1], 1f) }
+                            if (!autoColor) LabeledSlider(
+                                label = "רוויה",
+                                value = hsv[1],
+                                range = 0f..1f,
+                                valueText = "",
+                            ) { s -> color = Color.hsv(hsv[0], s, 1f) }
+                        }
 
-                if (mode != Mode.SOLID && mode != Mode.MUSIC) {
-                    LabeledSlider(
-                        label = "קצב",
-                        value = bpm,
-                        range = 2f..120f,
-                        valueText = "${bpm.toInt()} לדקה",
-                    ) { bpm = it }
-                }
+                        LabeledSlider(
+                            label = "עוצמת אור",
+                            value = brightness,
+                            range = 0f..1f,
+                            valueText = "${(brightness * 100).toInt()}%",
+                        ) { brightness = it }
 
-                if (mode == Mode.LAVA) {
-                    SectionTitle("עולם")
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Chip("🐋 צורות וחיות", selected = autoCreatures) { autoCreatures = !autoCreatures }
-                        Chip("🏗 עולם חלומי", selected = worldOn) { worldOn = !worldOn }
-                    }
-                    Text(
-                        "נגיעה קטנה — בועה קטנה. לחיצה — בועה גדולה. לחיצה ארוכה — צורה מיוחדת (כוכב, נר, מפתח, לב). חיה כהה נדלקת בנגיעה ונכבית בנגיעה נוספת; כמה נגיעות מהירות מפצפצות אותה. נגיעה בנורה של חיה מאירה אותה ופורשת מגן אור. צורות וחיות אפשר לזרוק — הן קופצות מקצות המסך. העיר על אופק אינסופי: גרירה מזיזה אותה, וכשהמבט עוצר צומחים צמחים ומגיעות משאיות לבנות.",
-                        color = Color(0x99FFFFFF),
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-                if (interactive) {
-                    SectionTitle("ציור")
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        listOf("כבוי", "✏️ תמיד ציור", "✏️ כפתור על המסך").forEachIndexed { i, label ->
-                            Chip(label, selected = drawControl == i) {
-                                drawControl = i
-                                drawActive = false
+                        if (mode != Mode.SOLID && mode != Mode.MUSIC) {
+                            LabeledSlider(
+                                label = "קצב",
+                                value = bpm,
+                                range = 2f..120f,
+                                valueText = "${bpm.toInt()} לדקה",
+                            ) { bpm = it }
+                        }
+
+                        if (mode == Mode.LAVA) {
+                            SectionTitle("עולם")
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Chip("🐋 צורות וחיות", selected = autoCreatures) { autoCreatures = !autoCreatures }
+                                Chip("🏗 עולם חלומי", selected = worldOn) { worldOn = !worldOn }
+                            }
+                            Text(
+                                "נגיעה קטנה — בועה קטנה. לחיצה — בועה גדולה. לחיצה ארוכה — צורה מיוחדת (כוכב, נר, מפתח, לב). חיה כהה נדלקת בנגיעה ונכבית בנגיעה נוספת; שתי נגיעות מהירות מפצפצות אותה. נגיעה בנורה של חיה מאירה אותה ופורשת מגן אור. צורות וחיות אפשר לזרוק — הן קופצות מקצות המסך. העיר על אופק אינסופי: גרירה מזיזה אותה, וכשהמבט עוצר צומחים צמחים ומגיעות משאיות לבנות.",
+                                color = Color(0x99FFFFFF),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        }
+                        1 -> {
+                        if (!interactive) {
+                            Text(
+                                "משחק במגע — בלבה או בנצנצים (לשונית תצוגה ← מצב).",
+                                color = Color(0x99FFFFFF),
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 10.dp),
+                            )
+                        }
+                        if (interactive) {
+                            SectionTitle("ציור")
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf("כבוי", "✏️ תמיד ציור", "✏️ כפתור על המסך").forEachIndexed { i, label ->
+                                    Chip(label, selected = drawControl == i) {
+                                        drawControl = i
+                                        drawActive = false
+                                    }
+                                }
+                            }
+                            if (drawControl == 2) {
+                                Text(
+                                    "כפתור ✏️ יופיע בפינה התחתונה של המסך — לחיצה עליו מפעילה ומכבה ציור.",
+                                    color = Color(0x99FFFFFF),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            if (drawControl != 0) {
+                                Text(
+                                    if (mode == Mode.LAVA) "ציירו באצבע — כשעוזבים, יש שנייה להוסיף עוד קו, ואז הציור הופך לענן לבה שמרחף ומתפרק לבועות (עד 10 שניות ציור)"
+                                    else "ציירו באצבע קו של נצנצים שנופל לאט ונעלם",
+                                    color = Color(0x99FFFFFF),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            SectionTitle("נשיפה")
+                            Row {
+                                Chip(if (blowOn) "🌬 נשיפה מעיפה: פועל" else "🌬 נשיפה מעיפה: כבוי", selected = blowOn) {
+                                    blowOn = !blowOn
+                                    if (blowOn && !hasMic) micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                            if (blowOn) {
+                                Text(
+                                    if (hasMic) "נשפו על הטלפון — מה שקרוב לנשיפה עף לצד השני, גם ציורים וצורות (בטלפונים עם שני מיקרופונים מזהה אם נושפים מלמטה או מלמעלה)"
+                                    else "צריך הרשאת מיקרופון — הקש כאן לאישור",
+                                    color = Color(0x99FFFFFF),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .padding(top = 6.dp)
+                                        .clickable(enabled = !hasMic) { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                )
+                            }
+                            Row(Modifier.padding(top = 8.dp)) {
+                                Chip(if (shakeOn) "📳 ניעור מגלגל החוצה: פועל" else "📳 ניעור מגלגל החוצה: כבוי", selected = shakeOn) { shakeOn = !shakeOn }
+                            }
+                            SectionTitle("רטט במגע")
+                            Row {
+                                Chip(if (hapticsOn) "📳 רטט: פועל" else "📳 רטט: כבוי", selected = hapticsOn) {
+                                    hapticsOn = !hapticsOn
+                                    if (hapticsOn) haptics.play(Haptic.POP)
+                                }
+                            }
+                            if (hapticsOn) {
+                                LabeledSlider(
+                                    label = "עוצמת רטט",
+                                    value = hapticStrength,
+                                    range = 0.1f..1f,
+                                    valueText = "${(hapticStrength * 100).toInt()}%",
+                                ) {
+                                    hapticStrength = it
+                                    haptics.strength = it
+                                    haptics.play(Haptic.SMALL)
+                                }
                             }
                         }
-                    }
-                    if (drawControl == 2) {
-                        Text(
-                            "כפתור ✏️ יופיע בפינה התחתונה של המסך — לחיצה עליו מפעילה ומכבה ציור.",
-                            color = Color(0x99FFFFFF),
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                    }
-                    if (drawControl != 0) {
-                        Text(
-                            if (mode == Mode.LAVA) "ציירו באצבע — כשעוזבים, יש שנייה להוסיף עוד קו, ואז הציור הופך לענן לבה שמרחף ומתפרק לבועות (עד 10 שניות ציור)"
-                            else "ציירו באצבע קו של נצנצים שנופל לאט ונעלם",
-                            color = Color(0x99FFFFFF),
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                    }
-                    SectionTitle("נשיפה")
-                    Row {
-                        Chip(if (blowOn) "🌬 נשיפה מעיפה: פועל" else "🌬 נשיפה מעיפה: כבוי", selected = blowOn) {
-                            blowOn = !blowOn
-                            if (blowOn && !hasMic) micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+
                         }
-                    }
-                    if (blowOn) {
-                        Text(
-                            if (hasMic) "נשפו על הטלפון — מה שקרוב לנשיפה עף לצד השני, גם ציורים וצורות (בטלפונים עם שני מיקרופונים מזהה אם נושפים מלמטה או מלמעלה)"
-                            else "צריך הרשאת מיקרופון — הקש כאן לאישור",
-                            color = Color(0x99FFFFFF),
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .padding(top = 6.dp)
-                                .clickable(enabled = !hasMic) { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                        )
-                    }
-                    Row(Modifier.padding(top = 8.dp)) {
-                        Chip(if (shakeOn) "📳 ניעור מגלגל החוצה: פועל" else "📳 ניעור מגלגל החוצה: כבוי", selected = shakeOn) { shakeOn = !shakeOn }
-                    }
-                    SectionTitle("רטט במגע")
-                    Row {
-                        Chip(if (hapticsOn) "📳 רטט: פועל" else "📳 רטט: כבוי", selected = hapticsOn) {
-                            hapticsOn = !hapticsOn
-                            if (hapticsOn) haptics.play(Haptic.POP)
+                        2 -> {
+                        SectionTitle("צלילים")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Chip(if (musicOn) "🎵 מוזיקה: פועל" else "🎵 מוזיקה: כבוי", selected = musicOn) { musicOn = !musicOn }
+                            Chip(if (sfxOn) "🔊 פצפוצים: פועל" else "🔊 פצפוצים: כבוי", selected = sfxOn) {
+                                sfxOn = !sfxOn
+                                if (sfxOn) SoundEngine.play(Haptic.POP)
+                            }
                         }
-                    }
-                    if (hapticsOn) {
-                        LabeledSlider(
-                            label = "עוצמת רטט",
-                            value = hapticStrength,
-                            range = 0.1f..1f,
-                            valueText = "${(hapticStrength * 100).toInt()}%",
+                        if (musicOn) {
+                            Row(
+                                Modifier
+                                    .padding(top = 8.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf("🎁 תיבת נגינה", "🎼 קסילופון", "🎋 חליל פאן", "🪕 נבל", "🏺 אוקרינה").forEachIndexed { i, label ->
+                                    Chip(label, selected = instrument == i) { instrument = i }
+                                }
+                            }
+                            LabeledSlider("עוצמת מוזיקה", musicVol, 0f..1f, "${(musicVol * 100).toInt()}%") { musicVol = it }
+                        }
+                        if (sfxOn) {
+                            LabeledSlider("עוצמת פצפוצים", sfxVol, 0f..1f, "${(sfxVol * 100).toInt()}%") {
+                                sfxVol = it
+                            }
+                        }
+
+                        }
+                        3 -> {
+                        if (mode != Mode.LAVA) {
+                            Text(
+                                "שמות ומילים בעננים מופיעים במצב לבה.",
+                                color = Color(0x99FFFFFF),
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(top = 10.dp),
+                            )
+                        }
+                        if (mode == Mode.LAVA) {
+                            SectionTitle("שמות בעננים")
+                            TagEditor(
+                                tags = childName.split(',', '،', '\n').map { it.trim() }.filter { it.isNotEmpty() },
+                                addLabel = "+ שם",
+                            ) { childName = it.joinToString(", ") }
+                            Row(Modifier.padding(top = 10.dp)) {
+                                Chip("💬 מילים טובות בשמיים", selected = goodWords) { goodWords = !goodWords }
+                            }
+                            if (goodWords) {
+                                TagEditor(tags = skyWords, addLabel = "+ מילים") { skyWords = it }
+                            }
+                            Text(
+                                "בדרך כלל מופיע בשמיים כיתוב אחד (לפעמים שניים), שלם בבת אחת. נגיעה בתגית — עריכה, ✕ — מחיקה.",
+                                color = Color(0x99FFFFFF),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+
+                        }
+                        4 -> {
+                        SectionTitle("כיבוי אוטומטי")
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            hapticStrength = it
-                            haptics.strength = it
-                            haptics.play(Haptic.SMALL)
+                            sleepOptions.forEach { m ->
+                                Chip(if (m == 0) "ללא" else "$m דק׳", selected = m == sleepMinutes) {
+                                    sleepMinutes = m
+                                    sleepStartAt = System.currentTimeMillis()
+                                    sleepEndAt = if (m == 0) 0L else sleepStartAt + m * 60_000L
+                                }
+                            }
+                        }
+
+                        Row(Modifier.padding(top = 8.dp)) {
+                            Chip(if (windDown) "😴 הירדמות הדרגתית: פועל" else "😴 הירדמות הדרגתית: כבוי", selected = windDown) { windDown = !windDown }
+                        }
+                        Text(
+                            "עם טיימר: האור מתעמעם לאט, התנועה והמוזיקה מאטות, והעולם נרגע — עד שהמנורה כבה.",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+
+                        }
+                        else -> {
+                        Row(Modifier.padding(top = 10.dp)) {
+                            Chip(if (family.isSetUp) "👨‍👩‍👧 אזור הורים" + (child?.let { " · ${it.avatar} ${it.name}" } ?: "") else "👨‍👩‍👧 הקמת אזור הורים", selected = false) {
+                                showParent = true
+                            }
+                        }
+
+                        SectionTitle("עדכונים")
+                        val hoursLeft = ((devUntil - System.currentTimeMillis()) / 3600_000L).coerceAtLeast(0L)
+                        Row {
+                            Chip(
+                                if (devMode) "🛠 מצב פיתוח: פעיל עוד $hoursLeft ש׳" else "🛠 מצב פיתוח: כבוי",
+                                selected = devMode,
+                            ) {
+                                devUntil = if (devMode) 1L else System.currentTimeMillis() + devWindowMs
+                            }
+                        }
+                        Row(Modifier.padding(top = 8.dp)) {
+                            Chip("⬇ בדוק ועדכן עכשיו", selected = false) {
+                                checkNonce++
+                                updLog = "בודק…"
+                            }
+                        }
+                        if (updLog.isNotBlank()) {
+                            Text(
+                                "סטטוס: $updLog",
+                                color = Color(0xFFFFC46B),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        Text(
+                            if (devMode) "בודק עדכון כל דקה ומתקין אוטומטית ברקע. גרסה ${BuildConfig.VERSION_CODE}."
+                            else "בודק עדכון רק בפתיחת האפליקציה. גרסה ${BuildConfig.VERSION_CODE}.",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            if (mode == Mode.LAVA) "בלבה: נגיעה מפוצצת בועה, נגיעה כפולה יוצרת צורה מצחיקה, גרירה דוחפת, לחיצה ארוכה יוצרת בועה חדשה. לחזרה לתפריט: כפתור ☰ או 'חזור'."
+                            else if (mode == Mode.SPARKLE) "בנצנצים: נגיעה מפוצצת, נגיעה כפולה = מפץ גדול, גרירה משאירה שובל, לחיצה ארוכה = מזרקה. לחזרה לתפריט: כפתור ☰ או 'חזור'."
+                            else "הקש על המסך כדי להסתיר או להציג את הפקדים",
+                            color = Color(0x99FFFFFF),
+                            fontSize = 12.sp,
+                        )
                         }
                     }
+                    Spacer(Modifier.height(12.dp))
                 }
-
-                SectionTitle("צלילים")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Chip(if (musicOn) "🎵 מוזיקה: פועל" else "🎵 מוזיקה: כבוי", selected = musicOn) { musicOn = !musicOn }
-                    Chip(if (sfxOn) "🔊 פצפוצים: פועל" else "🔊 פצפוצים: כבוי", selected = sfxOn) {
-                        sfxOn = !sfxOn
-                        if (sfxOn) SoundEngine.play(Haptic.POP)
-                    }
-                }
-                if (musicOn) {
-                    Row(
-                        Modifier
-                            .padding(top = 8.dp)
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        listOf("🎁 תיבת נגינה", "🎼 קסילופון", "🎋 חליל פאן").forEachIndexed { i, label ->
-                            Chip(label, selected = instrument == i) { instrument = i }
-                        }
-                    }
-                    LabeledSlider("עוצמת מוזיקה", musicVol, 0f..1f, "${(musicVol * 100).toInt()}%") { musicVol = it }
-                }
-                if (sfxOn) {
-                    LabeledSlider("עוצמת פצפוצים", sfxVol, 0f..1f, "${(sfxVol * 100).toInt()}%") {
-                        sfxVol = it
-                    }
-                }
-
-                if (mode == Mode.LAVA) {
-                    SectionTitle("שמות בעננים")
-                    TagEditor(
-                        tags = childName.split(',', '،', '\n').map { it.trim() }.filter { it.isNotEmpty() },
-                        addLabel = "+ שם",
-                    ) { childName = it.joinToString(", ") }
-                    Row(Modifier.padding(top = 10.dp)) {
-                        Chip("💬 מילים טובות בשמיים", selected = goodWords) { goodWords = !goodWords }
-                    }
-                    if (goodWords) {
-                        TagEditor(tags = skyWords, addLabel = "+ מילים") { skyWords = it }
-                    }
-                    Text(
-                        "השמות והמילים נכתבים בעננים אות אחרי אות. נגיעה בתגית — עריכה, ✕ — מחיקה.",
-                        color = Color(0x99FFFFFF),
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-
-                SectionTitle("כיבוי אוטומטי")
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    sleepOptions.forEach { m ->
-                        Chip(if (m == 0) "ללא" else "$m דק׳", selected = m == sleepMinutes) {
-                            sleepMinutes = m
-                            sleepStartAt = System.currentTimeMillis()
-                            sleepEndAt = if (m == 0) 0L else sleepStartAt + m * 60_000L
-                        }
-                    }
-                }
-
-                Row(Modifier.padding(top = 8.dp)) {
-                    Chip(if (windDown) "😴 הירדמות הדרגתית: פועל" else "😴 הירדמות הדרגתית: כבוי", selected = windDown) { windDown = !windDown }
-                }
-                Text(
-                    "עם טיימר: האור מתעמעם לאט, התנועה והמוזיקה מאטות, והעולם נרגע — עד שהמנורה כבה.",
-                    color = Color(0x99FFFFFF),
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-
-                SectionTitle("עדכונים")
-                val hoursLeft = ((devUntil - System.currentTimeMillis()) / 3600_000L).coerceAtLeast(0L)
-                Row {
-                    Chip(
-                        if (devMode) "🛠 מצב פיתוח: פעיל עוד $hoursLeft ש׳" else "🛠 מצב פיתוח: כבוי",
-                        selected = devMode,
-                    ) {
-                        devUntil = if (devMode) 1L else System.currentTimeMillis() + devWindowMs
-                    }
-                }
-                Row(Modifier.padding(top = 8.dp)) {
-                    Chip("⬇ בדוק ועדכן עכשיו", selected = false) {
-                        checkNonce++
-                        updLog = "בודק…"
-                    }
-                }
-                if (updLog.isNotBlank()) {
-                    Text(
-                        "סטטוס: $updLog",
-                        color = Color(0xFFFFC46B),
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-                Text(
-                    if (devMode) "בודק עדכון כל דקה ומתקין אוטומטית ברקע. גרסה ${BuildConfig.VERSION_CODE}."
-                    else "בודק עדכון רק בפתיחת האפליקציה. גרסה ${BuildConfig.VERSION_CODE}.",
-                    color = Color(0x99FFFFFF),
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    if (mode == Mode.LAVA) "בלבה: נגיעה מפוצצת בועה, נגיעה כפולה יוצרת צורה מצחיקה, גרירה דוחפת, לחיצה ארוכה יוצרת בועה חדשה. לחזרה לתפריט: כפתור ☰ או 'חזור'."
-                    else if (mode == Mode.SPARKLE) "בנצנצים: נגיעה מפוצצת, נגיעה כפולה = מפץ גדול, גרירה משאירה שובל, לחיצה ארוכה = מזרקה. לחזרה לתפריט: כפתור ☰ או 'חזור'."
-                    else "הקש על המסך כדי להסתיר או להציג את הפקדים",
-                    color = Color(0x99FFFFFF),
-                    fontSize = 12.sp,
-                )
             }
         }
 
@@ -1328,6 +1390,26 @@ private fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
             text,
             color = if (selected) Color.Black else Color.White,
             fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
+    }
+}
+
+/** A tab at the top of the menu. */
+@Composable
+private fun TabChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) Color(0x33FFC46B) else Color.Transparent)
+            .border(1.dp, if (selected) Color(0xFFFFC46B) else Color(0x33FFFFFF), RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text,
+            color = if (selected) Color(0xFFFFC46B) else Color(0xCCFFFFFF),
+            fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
         )
     }

@@ -122,14 +122,6 @@ private val CREATURES = listOf(
             p(-0.6f, -0.1f, 0.04f), p(-0.68f, 0.05f, 0.04f),
         ), 1, 1.1f, foot = 1.12f,
     ),
-    // firefly with a glowing tail
-    CreatureTemplate(
-        arrayOf(
-            p(0f, 0f, 0.2f), p(0.24f, -0.03f, 0.13f), p(-0.06f, -0.24f, 0.16f), p(0.1f, -0.26f, 0.13f),
-            p(0.34f, -0.16f, 0.03f), p(0.4f, -0.22f, 0.03f),
-            p(-0.3f, 0.06f, 0.15f, 1f),
-        ), 0, 0.6f,
-    ),
 )
 
 private val LIGHT_CREATURES = CREATURES.filter { it.hasBulb }
@@ -245,9 +237,8 @@ class Cloud(var x: Float, var y: Float, val size: Float, val kind: Int, val text
     var vy = 0f
     /** Seconds before this cloud starts to appear (words of a name appear one after another). */
     var delay = 0f
-    /** Letters shown so far: names are written letter by letter. */
-    val shown: String
-        get() = if (kind != 2) text else text.take(((age - 1f) / 0.7f).toInt().coerceIn(1, text.length))
+    /** The text appears as a whole (not letter by letter). */
+    val shown: String get() = text
     val life = if (kind == 2) 28f else 24f
     val speed = rr(0.012f, 0.025f) * (if (Random.nextBoolean()) 1f else -1f)
     val puffs = Array(Random.nextInt(6, 10)) {
@@ -275,6 +266,15 @@ class TowerJob(val item: WorldItem, var pileX: Float) {
     var climbT = 0f
 }
 
+/**
+ * How many texts are on the screen, so there is usually one and sometimes two — never a crowd.
+ * [sky] = messages in the clouds, [challenge] = a letter / number / exercise floating up.
+ */
+object TextBudget {
+    @Volatile var sky = 0
+    @Volatile var challenge = false
+}
+
 val DEFAULT_SKY_WORDS = listOf("לילה טוב", "חלומות מתוקים", "אוהבים אותך", "שינה מתוקה", "מחר יום חדש", "לילה רגוע")
 
 class WorldSim {
@@ -300,28 +300,26 @@ class WorldSim {
     /** Kind words written in the sky (editable as tags in the menu). */
     var kindWords: List<String> = DEFAULT_SKY_WORDS
 
-    /** The words for the next sky message: the names, sometimes with a kind word. */
-    private fun nameWords(): List<String> {
+    /** The sky messages to choose from: the names and the kind words, each one a whole message. */
+    private fun skyPhrases(): List<String> {
         val names = childName.split(',', '،', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-        val out = ArrayList<String>()
-        if (goodWords && kindWords.isNotEmpty() && (names.isEmpty() || Random.nextFloat() < 0.6f)) out += kindWords.random().split(' ').filter { it.isNotBlank() }
-        out += names.flatMap { it.split(' ').filter { p -> p.isNotBlank() } }
-        return out.take(6)
+        val kind = if (goodWords) kindWords.filter { it.isNotBlank() } else emptyList()
+        return names + kind
     }
 
-    /** Writes words one after another, near each other but not in a straight line. */
-    private fun spawnWords(words: List<String>, m: Float) {
-        if (words.isEmpty()) return
-        val baseX = w * rr(0.3f, 0.7f)
-        val baseY = h * rr(0.18f, 0.3f)
-        var delay = 0f
-        words.forEachIndexed { i, word ->
-            val dx = (if (i % 2 == 0) -1f else 1f) * w * rr(0.05f, 0.18f) * (if (i == 0) 0f else 1f)
-            val dy = i * h * 0.075f + rr(-0.02f, 0.02f) * h
-            val c = Cloud(baseX + dx, baseY + dy, m * 0.17f, 2, word)
-            c.delay = delay
+    /**
+     * Usually one message in the sky; sometimes (not often) a second one a little later.
+     * Each message appears whole, not letter by letter.
+     */
+    private fun spawnWords(m: Float) {
+        val all = skyPhrases().shuffled()
+        if (all.isEmpty()) return
+        val y1 = h * rr(0.16f, 0.24f)
+        clouds += Cloud(w * rr(0.3f, 0.7f), y1, m * 0.17f, 2, all[0])
+        if (all.size > 1 && Random.nextFloat() < 0.25f && !TextBudget.challenge) {
+            val c = Cloud(w * rr(0.3f, 0.7f), y1 + h * rr(0.12f, 0.16f), m * 0.17f, 2, all[1])
+            c.delay = rr(3f, 6f)
             clouds += c
-            delay += 0.9f + word.length * 0.7f
         }
     }
 
@@ -409,7 +407,7 @@ class WorldSim {
         camTimer -= dt
         if (camTimer <= 0f && !dragging && camVel == 0f) {
             camTimer = rr(16f, 32f)
-            camZoomTarget = if (Random.nextFloat() < 0.35f) rr(0.75f, 0.95f) else rr(1.05f, 1.6f)
+            camZoomTarget = if (Random.nextFloat() < 0.35f) rr(0.85f, 0.95f) else rr(1.05f, 1.6f)
             val r = Random.nextFloat()
             camXTarget = when {
                 r < 0.35f -> camX + (if (Random.nextBoolean()) 1f else -1f) * w * rr(0.5f, 1.4f) // new land
@@ -448,7 +446,7 @@ class WorldSim {
             zoomBeforeMove = -1f
         }
         val ease = moveOut * moveOut * (3f - 2f * moveOut)
-        camZoom = baseZoom * (1f - 0.38f * ease)
+        camZoom = baseZoom * (1f - 0.22f * ease)
     }
 
     /**
@@ -463,7 +461,7 @@ class WorldSim {
             n == 0 -> rr(0.95f, 1.05f) // empty land: things will soon grow here
             n <= 3 -> rr(1.3f, 1.5f)
             n <= 7 -> rr(1.05f, 1.25f)
-            else -> rr(0.8f, 0.92f)
+            else -> rr(0.88f, 0.95f)
         }
     }
 
@@ -637,8 +635,8 @@ class WorldSim {
         stepSky(dt, creatures)
         stepCamera(dt)
 
-        // the dream world: appears while you play, fades away ~1 minute after the last touch
-        val alive = building && clock - lastTouch < 60f
+        // the land and the city are always there (they don't wait for a touch)
+        val alive = building
         presence = if (alive) min(1f, presence + dt / 3f) else max(0f, presence - dt / 15f)
         if (presence <= 0f && !alive && items.isNotEmpty()) clearWorld()
         if (presence <= 0f) return
@@ -699,7 +697,9 @@ class WorldSim {
                 nameTimer -= dt
                 if (nameTimer <= 0f) {
                     nameTimer = rr(45f, 75f)
-                    if (clouds.none { it.kind == 2 }) spawnWords(nameWords(), m)
+                    // a letter or a number is floating right now: wait, so there's one text at a time
+                    if (TextBudget.challenge) nameTimer = rr(6f, 10f)
+                    else if (clouds.none { it.kind == 2 }) spawnWords(m)
                 }
             }
             flockTimer -= dt
@@ -742,6 +742,7 @@ class WorldSim {
             c.vy *= cd
             if (c.age >= c.life || c.x < -w * 0.8f || c.x > w * 1.8f || c.y < -h * 0.5f || c.y > h * 1.5f) ci.remove()
         }
+        TextBudget.sky = clouds.count { it.kind == 2 }
         val fi = flocks.iterator()
         while (fi.hasNext()) {
             val f = fi.next()
@@ -757,7 +758,7 @@ class WorldSim {
      */
     /**
      * Touching a dark creature: it lights up; touching again turns it off;
-     * quick taps one after another (3) pop it. Returns 0 = missed, 1 = lit/unlit, 2 = popped (see [lastPopped]).
+     * two quick taps (like a double tap) pop it — easy for a small child. Returns 0 = missed, 1 = lit/unlit, 2 = popped (see [lastPopped]).
      */
     fun tapCreature(pos: Offset, slop: Float): Int {
         val si = swimmers.iterator()
@@ -768,9 +769,9 @@ class WorldSim {
                 floatArrayOf(s.x + pt[0] * s.scale * s.dir, s.y + bobY + pt[1] * s.scale, pt[2] * s.scale)
             }
             if (parts.any { hypotF(it[0] - pos.x, it[1] - pos.y) < it[2] + slop }) {
-                s.tapCount = if (clock - s.lastTap < 0.45f) s.tapCount + 1 else 1
+                s.tapCount = if (clock - s.lastTap < 0.7f) s.tapCount + 1 else 1
                 s.lastTap = clock
-                if (s.tapCount >= 3) {
+                if (s.tapCount >= 2) {
                     si.remove()
                     lastPopped = parts
                     return 2
@@ -1260,7 +1261,7 @@ class WorldSim {
         val m = min(w, h)
         // creatures that carry a light come more often (about every second one)
         val t = if (Random.nextFloat() < 0.55f) LIGHT_CREATURES.random() else CREATURES[Random.nextInt(CREATURES.size)]
-        val scale = m * 0.13f * t.scaleMul
+        val scale = m * 0.13f * t.scaleMul.coerceAtLeast(0.85f) // no tiny far-away silhouettes
         val dir = if (Random.nextBoolean()) 1f else -1f
         val x = if (dir > 0) -scale * 2f else w + scale * 2f
         val y = when (t.kind) {
@@ -2055,7 +2056,7 @@ fun DrawScope.drawBirds(world: WorldSim) {
     for (f in world.flocks) {
         val p = (f.t / f.dur).coerceIn(0f, 1f)
         // they come a bit closer but pass well off to the side, high up — never at the viewer
-        val near = 0.15f + 0.6f * p.pow(2f)
+        val near = 0.5f + 0.5f * p.pow(2f) // never tiny dots far away
         val startX = if (f.fromLeft) -w * 0.1f else w * 1.1f
         val endX = if (f.fromLeft) w * 1.3f else -w * 0.3f
         val cx = startX + (endX - startX) * p

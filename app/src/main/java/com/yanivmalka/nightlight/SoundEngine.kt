@@ -12,7 +12,7 @@ import kotlin.math.tanh
 import kotlin.random.Random
 
 /**
- * Tiny synthesizer: gentle generative lullaby (music box / xylophone / pan flute)
+ * Tiny synthesizer: gentle generative lullaby (music box / xylophone / pan flute / harp / ocarina)
  * plus bubble-pop sound effects. Everything is generated, no audio files.
  */
 object SoundEngine {
@@ -20,7 +20,7 @@ object SoundEngine {
 
     @Volatile var musicOn = false
     @Volatile var musicVol = 0.3f
-    @Volatile var instrument = 0 // 0 music box, 1 xylophone, 2 pan flute
+    @Volatile var instrument = 0 // 0 music box, 1 xylophone, 2 pan flute, 3 harp, 4 ocarina
     @Volatile var sfxOn = true
     @Volatile var sfxVol = 0.5f
     /** 0..1 extra fade (sleep timer). */
@@ -56,7 +56,7 @@ object SoundEngine {
         thread = null
     }
 
-    // kind: 0 music box, 1 xylophone, 2 pan flute, 3 pop, 4 noise burst, 5 soft bloop note
+    // kind: 0 music box, 1 xylophone, 2 pan flute, 3 pop, 4 noise burst, 5 soft bloop note, 6 harp, 7 ocarina
     private class Voice(
         val kind: Int,
         val f0: Float,
@@ -68,6 +68,7 @@ object SoundEngine {
         var n = 0
         var ph = 0.0
         var lp = 0f
+        val music get() = kind <= 2 || kind >= 6
     }
 
     // C major pentatonic — every combination sounds calm
@@ -152,7 +153,7 @@ object SoundEngine {
                         if (beat % 4 == 0) voices += note(instrument, notes[(deg - 5).coerceAtLeast(0)] / 2f, 0.3f)
                     }
                     val base = floatArrayOf(0.5f, 0.75f, 0.75f, 1.0f, 1.5f)[Random.nextInt(5)]
-                    val slow = if (instrument == 2) 1.6f else 1f
+                    val slow = if (instrument == 2 || instrument == 4) 1.6f else 1f
                     untilNote = (SR * base * slow / tempo.coerceIn(0.3f, 1f)).toInt()
                 }
             }
@@ -163,7 +164,7 @@ object SoundEngine {
             val it = voices.iterator()
             while (it.hasNext()) {
                 val v = it.next()
-                render(v, mix, block, if (v.kind <= 2) mv else sv)
+                render(v, mix, block, if (v.music) mv else sv)
                 if (v.n >= v.len) it.remove()
             }
             if (voices.size > 48) voices.subList(0, voices.size - 48).clear()
@@ -183,6 +184,8 @@ object SoundEngine {
     private fun note(inst: Int, f: Float, amp: Float): Voice = when (inst) {
         1 -> Voice(1, f / 2f, 0f, amp, (SR * 1.2f).toInt())
         2 -> Voice(2, f / 2f, 0f, amp * 0.8f, (SR * 1.6f).toInt())
+        3 -> Voice(6, f / 2f, 0f, amp * 0.8f, (SR * 2.6f).toInt())
+        4 -> Voice(7, f / 2f, 0f, amp * 0.85f, (SR * 1.5f).toInt())
         else -> Voice(0, f, 0f, amp * 0.7f, (SR * 2.2f).toInt())
     }
 
@@ -190,17 +193,17 @@ object SoundEngine {
         val vary = 0.85f + Random.nextFloat() * 0.3f
         when (h) {
             // soft, round "bloop" instead of a sharp click
-            Haptic.POP -> voices += Voice(3, 200f * vary, 620f * vary, 0.5f, (SR * 0.11f).toInt())
+            Haptic.POP -> voices += Voice(3, 220f * vary, 520f * vary, 0.3f, (SR * 0.12f).toInt())
             Haptic.SMALL -> voices += Voice(3, 500f * vary, 1100f * vary, 0.2f, (SR * 0.05f).toInt())
-            Haptic.SPLASH -> voices += Voice(3, 170f * vary, 380f * vary, 0.35f, (SR * 0.12f).toInt())
+            Haptic.SPLASH -> voices += Voice(3, 170f * vary, 380f * vary, 0.25f, (SR * 0.12f).toInt())
             // a new bubble: a few notes climbing a random pentatonic scale
             Haptic.CREATE -> risingBloops(voices, Random.nextInt(3, 5), 0.13f, 0.32f)
-            // a shape / creature pops: bloop bloop bloop going up
-            Haptic.BLOOPS -> risingBloops(voices, Random.nextInt(4, 6), 0.085f, 0.4f)
+            // a shape / creature pops: a soft "bloop bloop" going up (gentle, not dramatic)
+            Haptic.BLOOPS -> risingBloops(voices, 3, 0.11f, 0.2f)
             Haptic.BANG -> {
-                voices += Voice(4, 0f, 0f, 0.5f, (SR * 0.35f).toInt())
-                for (i in 0 until 5) {
-                    voices += Voice(3, (400f + i * 160f) * vary, (1400f + i * 200f) * vary, 0.3f, (SR * 0.05f).toInt(), wait = (SR * (0.05f + i * 0.06f)).toInt())
+                voices += Voice(4, 0f, 0f, 0.18f, (SR * 0.3f).toInt())
+                for (i in 0 until 3) {
+                    voices += Voice(5, notes[3 + i * 2] * 0.8f, notes[3 + i * 2], 0.18f, (SR * 0.28f).toInt(), wait = (SR * (0.06f + i * 0.1f)).toInt())
                 }
             }
         }
@@ -250,6 +253,22 @@ object SoundEngine {
                     val chiff = v.lp * 0.35f * exp(-t * 30f)
                     val tone = sin(v.ph) + 0.22 * sin(v.ph * 2.0) + 0.07 * sin(v.ph * 3.0)
                     (tone * 0.85 * att * rel * tail).toFloat() + chiff * tail
+                }
+                6 -> { // harp: plucked string, warm and round, rings softly
+                    v.ph += twoPi * v.f0 / SR
+                    val env = exp(-t * 1.6f) * minOf(1f, t * 250f)
+                    val bright = exp(-t * 6f) // the pluck's brightness fades first
+                    val tail = minOf(1f, (v.len - v.n) / (SR * 0.08f))
+                    ((sin(v.ph) + 0.45 * bright * sin(v.ph * 2.0) + 0.18 * bright * sin(v.ph * 3.0) + 0.06 * bright * sin(v.ph * 4.0)) * 0.75 * env * tail).toFloat()
+                }
+                7 -> { // ocarina: almost a pure tone, soft swell, gentle vibrato (a little clay flute)
+                    val vibDepth = 0.004 * ((t - 0.25) / 0.35).coerceIn(0.0, 1.0)
+                    v.ph += twoPi * v.f0 * (1.0 + vibDepth * sin(t * 2.0 * PI * 4.5)) / SR
+                    val a = minOf(1f, t / 0.09f)
+                    val att = a * a * (3f - 2f * a)
+                    val rel = exp(-maxOf(0f, t - 0.5f) * 2.5f)
+                    val tail = minOf(1f, (v.len - v.n) / (SR * 0.06f))
+                    ((sin(v.ph) + 0.08 * sin(v.ph * 3.0)) * 0.95 * att * rel * tail).toFloat()
                 }
                 3 -> { // bubble pop: quick upward chirp
                     val p = v.n.toFloat() / v.len

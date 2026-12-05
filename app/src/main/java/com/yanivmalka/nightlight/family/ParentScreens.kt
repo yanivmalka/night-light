@@ -407,14 +407,14 @@ private fun ChildEditor(c: ChildProfile, isActive: Boolean, onDeleteActive: () -
             Title("מה מוצג (לפי גיל)")
             val active = c.challenges.ifEmpty { ChallengeContent.defaultsFor(c.ageMonths()) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                ChallengeKind.values().forEach { k ->
+                ChallengeContent.kinds.forEach { k ->
                     Pill(k.label, k in active) {
                         val next = if (k in active) active - k else active + k
                         edit { it.copy(challenges = next) }
                     }
                 }
             }
-            Note("הכול מוצג יחד עם התשובה — למשל \u20661 + 1 = 2\u2069 — כדי לחזק ביטחון, לא כדי לבחון.")
+            Note("בתרגיל מופיע קודם \u20661 + 2 = ?\u2069 — נגיעה בתרגיל מגלה את התשובה, ואם לא נוגעים היא מופיעה לבד אחרי כמה שניות.")
             if (ChallengeKind.LETTERS_HE in active) {
                 Title("אילו אותיות להציג")
                 LetterPicker(ChallengeContent.hebrewLetters, c.hebrewLetters) { v -> edit { it.copy(hebrewLetters = v) } }
@@ -436,26 +436,34 @@ private fun ChildEditor(c: ChildProfile, isActive: Boolean, onDeleteActive: () -
         }
 
         if (c.featureOn(ProjectionFeature)) {
-            Title("תמונות משפחתיות")
+            Title("תמונות וסרטונים משפחתיים")
             val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris: List<Uri> ->
                 if (uris.isNotEmpty()) scope.launch {
-                    val names = withContext(Dispatchers.IO) { uris.mapNotNull { Photos.importPhoto(context, it) } }
+                    val names = withContext(Dispatchers.IO) { uris.mapNotNull { Photos.importMedia(context, it) } }
                     edit { it.copy(photos = it.photos + names) }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Pill("+ הוספה מהגלריה", false) {
-                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                 }
             }
             c.photos.forEachIndexed { i, name ->
                 Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val img = remember(name) { Photos.load(context, name) }
+                    val img = remember(name) { Photos.thumbnail(context, name) }
                     if (img != null) {
                         Image(img, null, contentScale = ContentScale.Crop, modifier = Modifier.size(54.dp).clip(CircleShape))
                     }
                     Spacer(Modifier.width(10.dp))
-                    Text("${i + 1}", color = Dim, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Text("${i + 1}" + if (Photos.isVideo(name)) "  🎬" else "", color = Dim, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    if (!Photos.isVideo(name)) {
+                        // a photo that came out sideways: turn it a quarter turn
+                        Pill("⟳", false) {
+                            val turned = Photos.rotate(context, name)
+                            if (turned != null) edit { it.copy(photos = it.photos.map { n -> if (n == name) turned else n }) }
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
                     Pill("▲", false) {
                         if (i > 0) edit { it.copy(photos = it.photos.toMutableList().apply { add(i - 1, removeAt(i)) }) }
                     }
@@ -470,20 +478,7 @@ private fun ChildEditor(c: ChildProfile, isActive: Boolean, onDeleteActive: () -
                     }
                 }
             }
-            Title("סגנון הקרנה")
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ProjectionStyle.values().forEach { s -> Pill(s.label, c.projection == s) { edit { it.copy(projection = s) } } }
-            }
-            Note("התמונות לא ממלאות את המסך — הן מופיעות בעדינות בתוך עולם הדמיון, לפי הסדר שקבעתם. סרטונים יתווספו בהמשך.")
-        }
-
-        if (c.featureOn(MelodyFeature)) {
-            Title("מנגינה")
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Pill("🎲 אלתור רגוע", c.melody.isEmpty()) { edit { it.copy(melody = "") } }
-                Melodies.all.forEach { m -> Pill(m.title, c.melody == m.id) { edit { it.copy(melody = m.id) } } }
-            }
-            Note("המנגינות נשמרות כתווים ומתנגנות בצלילים עדינים. המוזיקה מופעלת בתפריט ☰ ← צלילים.")
+            Note("כמו מקרן אמיתי: התמונה או הסרטון נראים רק על מה שהאור פוגש — עננים, בועות לבה, צורות וחיות — לפי הסדר שקבעתם. סרטונים מוקרנים בלי קול.")
         }
 
         if (c.featureOn(ActivityFeature)) ActivityReport(c)
