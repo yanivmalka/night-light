@@ -236,13 +236,20 @@ object SoundEngine {
                     val bright = exp(-t * 25f)
                     ((sin(v.ph) + 0.35 * bright * sin(v.ph * 3.9)) * env).toFloat()
                 }
-                2 -> { // pan flute: soft attack, breathy, slight vibrato
-                    val vib = 1.0 + 0.004 * sin(t * 2.0 * PI * 5.0)
+                2 -> { // flute: clear round tone, a tiny soft "chiff" only at the start, gentle late vibrato
+                    val vibDepth = 0.0035 * ((t - 0.3) / 0.4).coerceIn(0.0, 1.0)
+                    val vib = 1.0 + vibDepth * sin(t * 2.0 * PI * 5.0)
                     v.ph += twoPi * v.f0 * vib / SR
-                    val att = minOf(1f, t / 0.12f)
-                    val rel = exp(-maxOf(0f, t - 0.5f) * 3f)
-                    val breath = (Random.nextFloat() * 2f - 1f) * 0.08f * att * rel
-                    ((sin(v.ph) * 0.9 + 0.1 * sin(v.ph * 2.0)) * att * rel).toFloat() + breath
+                    val a = minOf(1f, t / 0.07f)
+                    val att = a * a * (3f - 2f * a) // smooth S-curve swell
+                    val rel = exp(-maxOf(0f, t - 0.45f) * 2.2f)
+                    val tail = minOf(1f, (v.len - v.n) / (SR * 0.06f)) // no click at the end
+                    // breath: low-passed (warm, not hissy) and only during the first ~0.1s
+                    val noise = Random.nextFloat() * 2f - 1f
+                    v.lp += (noise - v.lp) * 0.12f
+                    val chiff = v.lp * 0.35f * exp(-t * 30f)
+                    val tone = sin(v.ph) + 0.22 * sin(v.ph * 2.0) + 0.07 * sin(v.ph * 3.0)
+                    (tone * 0.85 * att * rel * tail).toFloat() + chiff * tail
                 }
                 3 -> { // bubble pop: quick upward chirp
                     val p = v.n.toFloat() / v.len
